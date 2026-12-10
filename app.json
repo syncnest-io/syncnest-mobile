@@ -1,0 +1,29 @@
+{
+  "expo": {
+    "name": "SyncNest",
+    "slug": "syncnest-mobile",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "scheme": "syncnest",
+    "assetBundlePatterns": [
+      "**/*"
+    ],
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "io.syncnest.mobile"
+    },
+    "android": {
+      "package": "io.syncnest.mobile",
+      "permissions": [
+        "READ_MEDIA_IMAGES",
+        "READ_MEDIA_VIDEO"
+      ]
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-file-system",
+      "expo-asset"
+    ]
+  }
+}
