@@ -1,12 +1,45 @@
+# dependencies
 node_modules/
+
+# Expo
 .expo/
+.expo-shared/
 dist/
 web-build/
-*.log
-.DS_Store
+expo-env.d.ts
+
+# Metro / native build artifacts
+.metro-health-check*
+.kotlin/
+*.hbc
+build/
+
+# credentials & signing
 *.jks
 *.p8
 *.p12
 *.key
+*.pem
 *.mobileprovision
+
+# env
+.env
+.env*.local
+
+# logs & debug
+*.log
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# test coverage
+coverage/
+
+# TypeScript
+*.tsbuildinfo
+
+# swap/backup files
 *.orig.*
+
+# macOS
+.DS_Store

@@ -1,6 +1,6 @@
 # SyncNest Mobile
 
-基于 Expo 的 React Native 客户端首版，支持登录 SyncNest Server、选择（或手动输入）本机目录，并通过 `DesktopService/AddFolder` 将目录关联到服务器。
+基于 Expo 的 React Native 客户端，支持登录 SyncNest Server，并把服务器上的同步目录下载到手机本地，供离线查看。
 
 ## 开发
 
@@ -16,8 +16,12 @@ npm run start
 ### 当前范围
 
 - 使用 DesktopAuthService 登录，并用 Expo SecureStore 保存会话令牌
-- 读取服务器上的同步根目录
-- 通过原生系统目录选择器（支持时）或手动路径关联本机目录
-- 将本地关联记录保存到设备安全存储，重启后仍可查看
+- 通过 `DirectoryService/ListFolders` 列出服务器上的同步目录
+- 点选服务器目录后，递归调用 `DesktopService/ListDirectory` 扫描文件，逐个
+  `PrepareDownload` 并用 Bearer token 下载到手机 `Documents/SyncNest/<目录名>`
+- 按 revision / contentHash 做增量同步，重复同步只下载变化的文件，并清理服务器上已删除的文件
+- 本地同步索引保存在应用文档目录的 `.syncnest/index/<folderId>.json`，关联记录保存在 SecureStore
+- 可通过 `DesktopService/AddFolder` 在服务器上新建空目录
+- iOS 已开启 `UIFileSharingEnabled` 与 `LSSupportsOpeningDocumentsInPlace`，同步文件可在「文件」App 的 SyncNest 文件夹中查看
 
-后续可在 `src/api.ts` 扩展目录内容列表、变更游标和文件传输接口；首版特意把 API 层独立出来，避免 UI 与同步实现耦合。
+后续可扩展：后台自动同步、`ListEntryChanges` 游标增量、上传（手机 → 服务器）以及 Android 公共目录（SAF）写入。

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ActivityIndicator,
-  Alert,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -16,9 +15,9 @@ import {
 import { Ionicons } from '@expo/vector-icons'
 
 import { SyncNestApi } from './src/api'
-import { pickDirectory } from './src/directoryPicker'
 import { clearSession, loadDirectories, loadSession, saveDirectories, saveSession } from './src/storage'
-import type { LinkedDirectory, RemoteFolder, Session } from './src/types'
+import { displayPath, localFolderUri, sanitizeName, syncRemoteFolder } from './src/sync'
+import type { LinkedDirectory, RemoteFolder, Session, SyncProgress } from './src/types'
 
 const DEFAULT_SERVER = 'http://127.0.0.1:8081'
 
@@ -30,6 +29,45 @@ function initials(value: string): string {
   return value.trim().slice(0, 1).toUpperCase() || 'S'
 }
 
+function formatDate(value?: string): string {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleString()
+}
+
+function formatRelative(value?: string): string {
+  if (!value) return '尚未同步'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return '尚未同步'
+  const diff = Date.now() - date.getTime()
+  if (diff < 60_000) return '刚刚同步'
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前同步`
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前同步`
+  return `${date.toLocaleDateString()} 同步`
+}
+
+function progressPercent(progress: SyncProgress | null): number {
+  if (!progress) return 0
+  if (progress.phase === 'done') return 100
+  if (progress.phase === 'scanning') return progress.totalFiles > 0 ? 12 : 6
+  if (progress.totalFiles === 0) return 100
+  return Math.round((progress.completedFiles / progress.totalFiles) * 100)
+}
+
+function progressLabel(progress: SyncProgress | null): string {
+  if (!progress) return '准备同步…'
+  if (progress.phase === 'scanning') {
+    return progress.totalFiles > 0
+      ? `正在扫描服务器目录… 已发现 ${progress.totalFiles} 个文件`
+      : '正在扫描服务器目录…'
+  }
+  if (progress.phase === 'done') return '同步完成'
+  return progress.currentPath
+    ? `正在下载 ${progress.completedFiles}/${progress.totalFiles} · ${progress.currentPath}`
+    : `正在下载 ${progress.completedFiles}/${progress.totalFiles}`
+}
+
 export default function App() {
   const [serverUrl, setServerUrl] = useState(DEFAULT_SERVER)
   const [session, setSession] = useState<Session | null>(null)
@@ -37,9 +75,14 @@ export default function App() {
   const [remoteFolders, setRemoteFolders] = useState<RemoteFolder[]>([])
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
-  const [localPath, setLocalPath] = useState('')
-  const [folderName, setFolderName] = useState('')
-  const [showForm, setShowForm] = useState(false)
+  const [showCreate, setShowCreate] = useState(false)
+  const [newFolderName, setNewFolderName] = useState('')
+  const [syncTarget, setSyncTarget] = useState<RemoteFolder | null>(null)
+  const [syncName, setSyncName] = useState('')
+  const [syncing, setSyncing] = useState(false)
+  const [progress, setProgress] = useState<SyncProgress | null>(null)
+  const [syncResult, setSyncResult] = useState('')
+  const [syncFailures, setSyncFailures] = useState(0)
   const [busy, setBusy] = useState(false)
   const [booting, setBooting] = useState(true)
   const [message, setMessage] = useState('')
@@ -104,57 +147,112 @@ export default function App() {
     await clearSession()
     setSession(null)
     setRemoteFolders([])
+    setSyncTarget(null)
+    setProgress(null)
+    setSyncResult('')
     setMessage('')
   }
 
-  async function handlePickDirectory() {
-    try {
-      const picked = await pickDirectory()
-      if (!picked) {
-        setMessage('当前设备没有可用的目录选择器，请直接输入目录路径')
-        return
-      }
-      setLocalPath(picked.uri)
-      if (!folderName) setFolderName(picked.name)
-      setMessage('')
-    } catch (error) {
-      setMessage(friendlyError(error))
-    }
-  }
-
-  async function handleLinkDirectory() {
-    const path = localPath.trim()
-    const name = folderName.trim()
-    if (!path || !name) {
-      setMessage('请先选择目录，并填写关联名称')
-      return
-    }
-    if (directories.some((directory) => directory.localPath === path)) {
-      setMessage('这个目录已经关联过了')
+  async function handleCreateRemoteFolder() {
+    const name = newFolderName.trim()
+    if (!name) {
+      setMessage('请填写服务器目录名称')
       return
     }
     setBusy(true)
     setMessage('')
     try {
       const remote = await api.addFolder(name)
-      const linked: LinkedDirectory = {
-        id: `${remote.id || Date.now()}`,
-        remoteId: remote.id,
-        name: remote.name || name,
-        localPath: path,
-        createdAt: new Date().toISOString(),
-      }
-      const nextDirectories = [linked, ...directories]
-      setDirectories(nextDirectories)
-      await saveDirectories(nextDirectories)
-      setLocalPath('')
-      setFolderName('')
-      setShowForm(false)
+      setNewFolderName('')
+      setShowCreate(false)
       await refreshFolders()
+      setMessage(`已在服务器创建目录「${remote.name || name}」`)
     } catch (error) {
       setMessage(friendlyError(error))
     } finally {
       setBusy(false)
+    }
+  }
+
+  function handleOpenSync(folder: RemoteFolder) {
+    if (syncing) return
+    const existing = directories.find((directory) => directory.remoteId === folder.id)
+    setSyncTarget(folder)
+    setSyncName(existing?.name ?? folder.name)
+    setProgress(null)
+    setSyncResult('')
+    setSyncFailures(0)
+    setMessage('')
+  }
+
+  function handleCloseSync() {
+    if (syncing) return
+    setSyncTarget(null)
+    setProgress(null)
+    setSyncResult('')
+    setSyncFailures(0)
+  }
+
+  function handleResync(directory: LinkedDirectory) {
+    const folder = remoteFolders.find((item) => item.id === directory.remoteId)
+    if (!folder) {
+      setMessage('服务器上已不存在这个目录，可能已被删除')
+      return
+    }
+    handleOpenSync(folder)
+  }
+
+  async function handleStartSync() {
+    if (!syncTarget || !session || syncing) return
+    const name = sanitizeName(syncName)
+    if (!syncName.trim()) {
+      setMessage('请填写手机上的保存目录名')
+      return
+    }
+    const clash = directories.find((directory) => directory.remoteId !== syncTarget.id && directory.name === name)
+    if (clash) {
+      setMessage(`已存在同名同步目录「${name}」，请换一个名称`)
+      return
+    }
+
+    setSyncing(true)
+    setMessage('')
+    setSyncResult('')
+    setSyncFailures(0)
+    try {
+      const result = await syncRemoteFolder({
+        api,
+        accessToken: session.accessToken,
+        folder: syncTarget,
+        folderName: name,
+        onProgress: setProgress,
+      })
+      const existing = directories.find((directory) => directory.remoteId === syncTarget.id)
+      const linked: LinkedDirectory = {
+        id: existing?.id ?? `${syncTarget.id || Date.now()}`,
+        remoteId: syncTarget.id,
+        name,
+        localPath: displayPath(name),
+        localUri: localFolderUri(name),
+        createdAt: existing?.createdAt ?? new Date().toISOString(),
+        lastSyncedAt: result.index.lastSyncedAt,
+        fileCount: Object.keys(result.index.entries).length,
+        totalBytes: result.totalBytes,
+      }
+      const nextDirectories = [linked, ...directories.filter((directory) => directory.remoteId !== linked.remoteId)]
+      setDirectories(nextDirectories)
+      await saveDirectories(nextDirectories)
+
+      const parts = [`下载 ${result.downloadedFiles} 个文件`]
+      if (result.skippedFiles > 0) parts.push(`跳过未变化 ${result.skippedFiles} 个`)
+      if (result.deletedFiles > 0) parts.push(`清理本地 ${result.deletedFiles} 个`)
+      if (result.failures.length > 0) parts.push(`${result.failures.length} 个失败（${result.failures[0].path}）`)
+      setSyncResult(`同步完成：${parts.join('，')}`)
+      setSyncFailures(result.failures.length)
+    } catch (error) {
+      setMessage(friendlyError(error))
+    } finally {
+      setSyncing(false)
     }
   }
 
@@ -171,7 +269,7 @@ export default function App() {
             <View style={styles.brandMark}><Ionicons name="sync-outline" size={25} color={colors.accent} /></View>
             <Text style={styles.eyebrow}>SYNCNEST MOBILE</Text>
             <Text style={styles.title}>把重要目录，带在身边</Text>
-            <Text style={styles.subtitle}>登录你的 SyncNest 服务器，随时查看并关联同步目录。</Text>
+            <Text style={styles.subtitle}>登录 SyncNest 服务器，把目录下载到手机，离线也能查看。</Text>
             <View style={styles.formBlock}>
               <Text style={styles.label}>服务器地址</Text>
               <TextInput autoCapitalize="none" autoCorrect={false} keyboardType="url" value={serverUrl} onChangeText={setServerUrl} placeholder="http://127.0.0.1:8081" placeholderTextColor={colors.muted} style={styles.input} />
@@ -191,6 +289,8 @@ export default function App() {
     )
   }
 
+  const percent = progressPercent(progress)
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar barStyle="dark-content" />
@@ -200,18 +300,208 @@ export default function App() {
           <Pressable onPress={handleLogout} accessibilityLabel="退出登录" hitSlop={10} style={styles.avatar}><Text style={styles.avatarText}>{initials(session.user.displayName || session.user.username)}</Text></Pressable>
         </View>
         <View style={styles.profileLine}><View style={styles.onlineDot} /><Text style={styles.profileText}>{session.user.displayName || session.user.username} · 已连接</Text><Text style={styles.serverText}>{serverUrl.replace(/^https?:\/\//, '')}</Text></View>
-        <View style={styles.summary}><View><Text style={styles.summaryLabel}>已关联目录</Text><Text style={styles.summaryValue}>{directories.length}</Text></View><View style={styles.summaryDivider} /><View><Text style={styles.summaryLabel}>服务器目录</Text><Text style={styles.summaryValue}>{remoteFolders.length}</Text></View><View style={styles.summaryIcon}><Ionicons name="cloud-done-outline" size={23} color={colors.accent} /></View></View>
+        <View style={styles.summary}>
+          <View><Text style={styles.summaryLabel}>已同步目录</Text><Text style={styles.summaryValue}>{directories.length}</Text></View>
+          <View style={styles.summaryDivider} />
+          <View><Text style={styles.summaryLabel}>服务器目录</Text><Text style={styles.summaryValue}>{remoteFolders.length}</Text></View>
+          <View style={styles.summaryIcon}><Ionicons name="cloud-download-outline" size={23} color={colors.accent} /></View>
+        </View>
         {!!message && <View style={styles.notice}><Ionicons name="information-circle-outline" size={18} color={colors.accent} /><Text style={styles.noticeText}>{message}</Text></View>}
-        <View style={styles.sectionHeader}><View><Text style={styles.sectionTitle}>关联目录</Text><Text style={styles.sectionHint}>选择本机目录并同步到服务器</Text></View><Pressable onPress={() => { setShowForm(!showForm); setMessage('') }} accessibilityLabel="添加关联目录" style={styles.addButton}><Ionicons name={showForm ? 'close' : 'add'} size={20} color={colors.white} /></Pressable></View>
-        {showForm && <View style={styles.addPanel}><Text style={styles.panelTitle}>新建关联</Text><Text style={styles.label}>本机目录</Text><View style={styles.pathRow}><TextInput value={localPath} onChangeText={setLocalPath} placeholder="/Documents/SyncNest" placeholderTextColor={colors.muted} style={[styles.input, styles.pathInput]} autoCapitalize="none" /><Pressable onPress={handlePickDirectory} style={styles.pickButton}><Ionicons name="folder-open-outline" size={18} color={colors.accent} /><Text style={styles.pickText}>选择</Text></Pressable></View><Text style={styles.label}>关联名称</Text><TextInput value={folderName} onChangeText={setFolderName} placeholder="例如：工作资料" placeholderTextColor={colors.muted} style={styles.input} /><Pressable disabled={busy} onPress={handleLinkDirectory} style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed, busy && styles.disabled]}>{busy ? <ActivityIndicator color={colors.white} /> : <><Text style={styles.primaryButtonText}>确认关联</Text><Ionicons name="link-outline" size={18} color={colors.white} /></>}</Pressable></View>}
-        {directories.length === 0 && !showForm ? <View style={styles.emptyState}><View style={styles.emptyIcon}><Ionicons name="folder-open-outline" size={29} color={colors.accent} /></View><Text style={styles.emptyTitle}>还没有关联目录</Text><Text style={styles.emptyText}>关联一个本机目录后，它会出现在你的 SyncNest 服务器中。</Text><Pressable onPress={() => setShowForm(true)} style={styles.secondaryButton}><Ionicons name="add" size={18} color={colors.accent} /><Text style={styles.secondaryButtonText}>添加第一个目录</Text></Pressable></View> : <View style={styles.directoryList}>{directories.map((directory) => <View key={directory.id} style={styles.directoryCard}><View style={styles.folderIcon}><Ionicons name="folder" size={22} color={colors.accent} /></View><View style={styles.directoryInfo}><Text style={styles.directoryName}>{directory.name}</Text><Text numberOfLines={1} style={styles.directoryPath}>{directory.localPath}</Text><View style={styles.statusLine}><View style={styles.onlineDot} /><Text style={styles.statusText}>已关联</Text></View></View><Ionicons name="chevron-forward" size={19} color={colors.muted} /></View>)}</View>}
+
+        <View style={styles.sectionHeader}>
+          <View><Text style={styles.sectionTitle}>服务器目录</Text><Text style={styles.sectionHint}>点选一个目录，下载到手机</Text></View>
+          <Pressable onPress={() => { setShowCreate(!showCreate); setMessage('') }} accessibilityLabel="新建服务器目录" style={styles.addButton}><Ionicons name={showCreate ? 'close' : 'add'} size={20} color={colors.white} /></Pressable>
+        </View>
+
+        {showCreate && (
+          <View style={styles.addPanel}>
+            <Text style={styles.panelTitle}>在服务器新建目录</Text>
+            <Text style={styles.label}>目录名称</Text>
+            <TextInput value={newFolderName} onChangeText={setNewFolderName} placeholder="例如：工作资料" placeholderTextColor={colors.muted} style={styles.input} />
+            <Pressable disabled={busy} onPress={handleCreateRemoteFolder} style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed, busy && styles.disabled]}>
+              {busy ? <ActivityIndicator color={colors.white} /> : <><Text style={styles.primaryButtonText}>创建目录</Text><Ionicons name="add-circle-outline" size={18} color={colors.white} /></>}
+            </Pressable>
+          </View>
+        )}
+
+        {syncTarget && (
+          <View style={styles.addPanel}>
+            <View style={styles.panelHeader}>
+              <Text style={styles.panelTitle}>同步「{syncTarget.name}」</Text>
+              <Pressable disabled={syncing} onPress={handleCloseSync} hitSlop={10} accessibilityLabel="关闭同步面板"><Ionicons name="close" size={18} color={colors.muted} /></Pressable>
+            </View>
+            <Text style={styles.label}>手机上的目录名</Text>
+            <TextInput value={syncName} onChangeText={setSyncName} editable={!syncing} placeholder="例如：工作资料" placeholderTextColor={colors.muted} style={styles.input} />
+            <Text style={styles.pathHint}>保存位置：{displayPath(syncName || syncTarget.name)}</Text>
+            {syncing && progress && (
+              <View style={styles.progressBlock}>
+                <View style={styles.progressTrack}>
+                  <View style={[styles.progressFill, { flex: Math.max(percent, 2) }]} />
+                  <View style={{ flex: Math.max(100 - percent, 0) }} />
+                </View>
+                <Text style={styles.progressText} numberOfLines={2}>{progressLabel(progress)}</Text>
+              </View>
+            )}
+            {!syncing && !!syncResult && (
+              <View style={styles.resultBox}>
+                <Ionicons name={syncFailures > 0 ? 'alert-circle-outline' : 'checkmark-circle'} size={17} color={syncFailures > 0 ? colors.error : colors.accent} />
+                <Text style={[styles.resultText, syncFailures > 0 && styles.resultTextError]}>{syncResult}</Text>
+              </View>
+            )}
+            <Pressable disabled={syncing} onPress={handleStartSync} style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed, syncing && styles.disabled]}>
+              {syncing ? <ActivityIndicator color={colors.white} /> : <><Text style={styles.primaryButtonText}>{syncResult ? '再次同步' : '开始同步'}</Text><Ionicons name="cloud-download-outline" size={18} color={colors.white} /></>}
+            </Pressable>
+          </View>
+        )}
+
+        <View style={styles.directoryList}>
+          {remoteFolders.map((folder) => {
+            const linked = directories.find((directory) => directory.remoteId === folder.id)
+            return (
+              <Pressable key={folder.id} onPress={() => handleOpenSync(folder)} style={({ pressed }) => [styles.directoryCard, pressed && styles.pressed]}>
+                <View style={styles.folderIcon}><Ionicons name="cloud-download-outline" size={22} color={colors.accent} /></View>
+                <View style={styles.directoryInfo}>
+                  <Text style={styles.directoryName}>{folder.name}</Text>
+                  <Text style={styles.directoryPath}>版本 {folder.revision}{folder.modifiedAt ? ` · ${formatDate(folder.modifiedAt)}` : ''}</Text>
+                  {linked ? (
+                    <View style={styles.statusLine}>
+                      <Ionicons name="checkmark-circle" size={13} color={colors.accent} />
+                      <Text style={styles.statusText}>{formatRelative(linked.lastSyncedAt)} · {linked.fileCount ?? 0} 个文件</Text>
+                    </View>
+                  ) : (
+                    <View style={styles.statusLine}>
+                      <Text style={styles.statusMuted}>未同步 · 点击开始下载</Text>
+                    </View>
+                  )}
+                </View>
+                <Ionicons name="chevron-forward" size={18} color={colors.muted} />
+              </Pressable>
+            )
+          })}
+        </View>
+        {remoteFolders.length === 0 && (
+          <View style={styles.emptyInline}>
+            <Text style={styles.emptyText}>服务器上还没有目录，点右上角 + 新建一个。</Text>
+          </View>
+        )}
+
+        <View style={styles.sectionHeader}>
+          <View><Text style={styles.sectionTitle}>已同步目录</Text><Text style={styles.sectionHint}>手机上的离线副本</Text></View>
+        </View>
+
+        {directories.length === 0 ? (
+          <View style={styles.emptyState}>
+            <View style={styles.emptyIcon}><Ionicons name="folder-open-outline" size={29} color={colors.accent} /></View>
+            <Text style={styles.emptyTitle}>还没有同步目录</Text>
+            <Text style={styles.emptyText}>在上方选择一个服务器目录，文件会下载到手机的 SyncNest 文件夹。</Text>
+          </View>
+        ) : (
+          <View style={styles.directoryList}>
+            {directories.map((directory) => (
+              <View key={directory.id} style={styles.directoryCard}>
+                <View style={styles.folderIcon}><Ionicons name="folder-open-outline" size={22} color={colors.accent} /></View>
+                <View style={styles.directoryInfo}>
+                  <Text style={styles.directoryName}>{directory.name}</Text>
+                  <Text style={styles.directoryPath} numberOfLines={1}>{directory.localPath}</Text>
+                  <View style={styles.statusLine}>
+                    <View style={styles.syncedDot} />
+                    <Text style={styles.statusText}>{formatRelative(directory.lastSyncedAt)}{typeof directory.fileCount === 'number' ? ` · ${directory.fileCount} 个文件` : ''}</Text>
+                  </View>
+                </View>
+                <Pressable onPress={() => handleResync(directory)} disabled={syncing} hitSlop={8} accessibilityLabel={`重新同步 ${directory.name}`} style={({ pressed }) => [styles.cardAction, pressed && styles.pressed, syncing && styles.disabled]}>
+                  <Ionicons name="refresh" size={17} color={colors.accent} />
+                </Pressable>
+              </View>
+            ))}
+          </View>
+        )}
+
+        <Text style={styles.footerText}>
+          {Platform.OS === 'ios'
+            ? `文件保存在「文件」App › 我的 iPhone › SyncNest\n${syncTarget ? displayPath(syncName || syncTarget.name) : '选择目录后开始下载'}`
+            : '文件保存在应用专属存储的 SyncNest 目录中'}
+        </Text>
       </ScrollView>
     </SafeAreaView>
   )
 }
 
-const colors = { background: '#F6F8F7', panel: '#FFFFFF', ink: '#17231F', muted: '#71807A', line: '#E3EAE6', accent: '#1D7A5E', accentDark: '#125640', white: '#FFFFFF', error: '#B64C48' }
+const colors = {
+  accent: '#2F8F6B',
+  accentDark: '#1F6B4F',
+  ink: '#13251D',
+  muted: '#6B7A73',
+  line: '#E3EAE6',
+  panel: '#FFFFFF',
+  white: '#FFFFFF',
+  error: '#B3453A',
+  background: '#F6F8F7',
+}
 
 const styles = StyleSheet.create({
-  flex: { flex: 1 }, safeArea: { flex: 1, backgroundColor: colors.background }, center: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.background }, loadingText: { color: colors.muted, marginTop: 12, fontSize: 14 }, loginContainer: { flexGrow: 1, padding: 28, paddingTop: 62 }, brandMark: { width: 52, height: 52, borderRadius: 17, backgroundColor: '#DDF0E8', alignItems: 'center', justifyContent: 'center', marginBottom: 28 }, eyebrow: { color: colors.accent, fontSize: 11, fontWeight: '800', letterSpacing: 1.2 }, title: { color: colors.ink, fontSize: 32, fontWeight: '800', lineHeight: 39, marginTop: 13, maxWidth: 330 }, subtitle: { color: colors.muted, fontSize: 15, lineHeight: 23, marginTop: 14, maxWidth: 330 }, formBlock: { marginTop: 35 }, label: { color: colors.ink, fontSize: 13, fontWeight: '700', marginBottom: 8, marginTop: 17 }, input: { backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line, borderRadius: 12, color: colors.ink, fontSize: 15, minHeight: 50, paddingHorizontal: 15 }, errorText: { color: colors.error, fontSize: 13, lineHeight: 19, marginTop: 14 }, primaryButton: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 12, flexDirection: 'row', gap: 9, justifyContent: 'center', minHeight: 52, marginTop: 22, paddingHorizontal: 18 }, primaryButtonText: { color: colors.white, fontSize: 15, fontWeight: '800' }, pressed: { opacity: 0.82 }, disabled: { opacity: 0.55 }, footerText: { color: colors.muted, fontSize: 12, marginTop: 28, textAlign: 'center' }, container: { padding: 22, paddingBottom: 44 }, header: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', paddingTop: 12 }, pageTitle: { color: colors.ink, fontSize: 30, fontWeight: '800', marginTop: 7 }, avatar: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 20, height: 40, justifyContent: 'center', width: 40 }, avatarText: { color: colors.white, fontSize: 16, fontWeight: '800' }, profileLine: { alignItems: 'center', flexDirection: 'row', marginTop: 12 }, onlineDot: { backgroundColor: '#42A67A', borderRadius: 4, height: 8, marginRight: 7, width: 8 }, profileText: { color: colors.muted, fontSize: 13 }, serverText: { color: colors.muted, flex: 1, fontSize: 12, marginLeft: 10, textAlign: 'right' }, summary: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 16, flexDirection: 'row', marginTop: 24, minHeight: 96, paddingHorizontal: 20 }, summaryLabel: { color: colors.muted, fontSize: 12, fontWeight: '600' }, summaryValue: { color: colors.ink, fontSize: 27, fontWeight: '800', marginTop: 5 }, summaryDivider: { backgroundColor: '#C9DFD4', height: 42, marginHorizontal: 28, width: 1 }, summaryIcon: { alignItems: 'flex-end', flex: 1 }, notice: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 10, flexDirection: 'row', gap: 8, marginTop: 16, padding: 12 }, noticeText: { color: colors.accentDark, flex: 1, fontSize: 13, lineHeight: 18 }, sectionHeader: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', marginTop: 32 }, sectionTitle: { color: colors.ink, fontSize: 20, fontWeight: '800' }, sectionHint: { color: colors.muted, fontSize: 12, marginTop: 5 }, addButton: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 12, height: 42, justifyContent: 'center', width: 42 }, addPanel: { backgroundColor: colors.panel, borderColor: colors.line, borderRadius: 16, borderWidth: 1, marginTop: 17, padding: 17 }, panelTitle: { color: colors.ink, fontSize: 16, fontWeight: '800' }, pathRow: { alignItems: 'center', flexDirection: 'row', gap: 9 }, pathInput: { flex: 1 }, pickButton: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 11, flexDirection: 'row', gap: 5, height: 50, justifyContent: 'center', paddingHorizontal: 13 }, pickText: { color: colors.accent, fontSize: 13, fontWeight: '800' }, emptyState: { alignItems: 'center', backgroundColor: colors.panel, borderColor: colors.line, borderRadius: 16, borderWidth: 1, marginTop: 18, padding: 30 }, emptyIcon: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 17, height: 58, justifyContent: 'center', width: 58 }, emptyTitle: { color: colors.ink, fontSize: 17, fontWeight: '800', marginTop: 17 }, emptyText: { color: colors.muted, fontSize: 13, lineHeight: 20, marginTop: 8, maxWidth: 280, textAlign: 'center' }, secondaryButton: { alignItems: 'center', borderColor: '#BBDCCD', borderRadius: 11, borderWidth: 1, flexDirection: 'row', gap: 6, marginTop: 20, minHeight: 44, paddingHorizontal: 16 }, secondaryButtonText: { color: colors.accent, fontSize: 13, fontWeight: '800' }, directoryList: { gap: 12, marginTop: 18 }, directoryCard: { alignItems: 'center', backgroundColor: colors.panel, borderColor: colors.line, borderRadius: 15, borderWidth: 1, flexDirection: 'row', minHeight: 90, padding: 15 }, folderIcon: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 13, height: 48, justifyContent: 'center', marginRight: 13, width: 48 }, directoryInfo: { flex: 1, minWidth: 0 }, directoryName: { color: colors.ink, fontSize: 15, fontWeight: '800' }, directoryPath: { color: colors.muted, fontSize: 12, marginTop: 5 }, statusLine: { alignItems: 'center', flexDirection: 'row', marginTop: 8 }, statusText: { color: colors.accent, fontSize: 11, fontWeight: '700' },
+  flex: { flex: 1 },
+  safeArea: { backgroundColor: colors.background, flex: 1 },
+  center: { alignItems: 'center', backgroundColor: colors.background, flex: 1, justifyContent: 'center' },
+  loadingText: { color: colors.muted, fontSize: 14, marginTop: 12 },
+  loginContainer: { flexGrow: 1, justifyContent: 'center', padding: 26 },
+  container: { padding: 22, paddingBottom: 44 },
+  brandMark: { alignItems: 'center', alignSelf: 'flex-start', borderRadius: 17, backgroundColor: '#DDF0E8', height: 54, justifyContent: 'center', width: 54 },
+  eyebrow: { color: colors.accent, fontSize: 11, fontWeight: '800', letterSpacing: 1.2 },
+  title: { color: colors.ink, fontSize: 32, fontWeight: '800', lineHeight: 39, marginTop: 13, maxWidth: 330 },
+  subtitle: { color: colors.muted, fontSize: 15, lineHeight: 23, marginTop: 14, maxWidth: 330 },
+  formBlock: { marginTop: 35 },
+  label: { color: colors.ink, fontSize: 13, fontWeight: '700', marginBottom: 8, marginTop: 17 },
+  input: { backgroundColor: colors.panel, borderColor: colors.line, borderRadius: 12, borderWidth: 1, color: colors.ink, fontSize: 15, minHeight: 50, paddingHorizontal: 15 },
+  errorText: { color: colors.error, fontSize: 13, lineHeight: 19, marginTop: 14 },
+  primaryButton: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 12, flexDirection: 'row', gap: 9, justifyContent: 'center', marginTop: 22, minHeight: 52, paddingHorizontal: 18 },
+  primaryButtonText: { color: colors.white, fontSize: 15, fontWeight: '800' },
+  pressed: { opacity: 0.82 },
+  disabled: { opacity: 0.55 },
+  footerText: { color: colors.muted, fontSize: 12, lineHeight: 18, marginTop: 28, textAlign: 'center' },
+  header: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', paddingTop: 12 },
+  pageTitle: { color: colors.ink, fontSize: 30, fontWeight: '800', marginTop: 7 },
+  avatar: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 20, height: 40, justifyContent: 'center', width: 40 },
+  avatarText: { color: colors.white, fontSize: 16, fontWeight: '800' },
+  profileLine: { alignItems: 'center', flexDirection: 'row', marginTop: 12 },
+  onlineDot: { backgroundColor: '#42A67A', borderRadius: 4, height: 8, marginRight: 7, width: 8 },
+  profileText: { color: colors.muted, fontSize: 13 },
+  serverText: { color: colors.muted, flex: 1, fontSize: 12, marginLeft: 10, textAlign: 'right' },
+  summary: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 16, flexDirection: 'row', marginTop: 24, minHeight: 96, paddingHorizontal: 20 },
+  summaryLabel: { color: colors.muted, fontSize: 12, fontWeight: '600' },
+  summaryValue: { color: colors.ink, fontSize: 27, fontWeight: '800', marginTop: 5 },
+  summaryDivider: { backgroundColor: '#C9DFD4', height: 42, marginHorizontal: 28, width: 1 },
+  summaryIcon: { alignItems: 'flex-end', flex: 1 },
+  notice: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 10, flexDirection: 'row', gap: 8, marginTop: 16, padding: 12 },
+  noticeText: { color: colors.accentDark, flex: 1, fontSize: 13, lineHeight: 18 },
+  sectionHeader: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', marginTop: 32 },
+  sectionTitle: { color: colors.ink, fontSize: 20, fontWeight: '800' },
+  sectionHint: { color: colors.muted, fontSize: 12, marginTop: 5 },
+  addButton: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 12, height: 42, justifyContent: 'center', width: 42 },
+  addPanel: { backgroundColor: colors.panel, borderColor: colors.line, borderRadius: 16, borderWidth: 1, marginTop: 17, padding: 17 },
+  panelHeader: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' },
+  panelTitle: { color: colors.ink, flex: 1, fontSize: 16, fontWeight: '800' },
+  pathHint: { color: colors.muted, fontSize: 12, lineHeight: 17, marginTop: 10 },
+  progressBlock: { marginTop: 16 },
+  progressTrack: { backgroundColor: '#E3EFE9', borderRadius: 4, flexDirection: 'row', height: 8, overflow: 'hidden' },
+  progressFill: { backgroundColor: colors.accent, borderRadius: 4 },
+  progressText: { color: colors.muted, fontSize: 12, lineHeight: 17, marginTop: 9 },
+  resultBox: { alignItems: 'flex-start', backgroundColor: '#F1F7F4', borderRadius: 10, flexDirection: 'row', gap: 7, marginTop: 16, padding: 12 },
+  resultText: { color: colors.accentDark, flex: 1, fontSize: 12, lineHeight: 18 },
+  resultTextError: { color: colors.error },
+  directoryList: { gap: 12, marginTop: 18 },
+  directoryCard: { alignItems: 'center', backgroundColor: colors.panel, borderColor: colors.line, borderRadius: 15, borderWidth: 1, flexDirection: 'row', minHeight: 86, padding: 15 },
+  folderIcon: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 13, height: 48, justifyContent: 'center', marginRight: 13, width: 48 },
+  directoryInfo: { flex: 1, minWidth: 0 },
+  directoryName: { color: colors.ink, fontSize: 15, fontWeight: '800' },
+  directoryPath: { color: colors.muted, fontSize: 12, marginTop: 5 },
+  statusLine: { alignItems: 'center', flexDirection: 'row', gap: 5, marginTop: 8 },
+  statusText: { color: colors.accent, fontSize: 11, fontWeight: '700' },
+  statusMuted: { color: colors.muted, fontSize: 11, fontWeight: '600' },
+  syncedDot: { backgroundColor: '#42A67A', borderRadius: 3, height: 6, width: 6 },
+  cardAction: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 10, height: 34, justifyContent: 'center', marginLeft: 8, width: 34 },
+  emptyInline: { backgroundColor: '#F1F7F4', borderRadius: 12, marginTop: 18, padding: 16 },
+  emptyState: { alignItems: 'center', backgroundColor: colors.panel, borderColor: colors.line, borderRadius: 16, borderWidth: 1, marginTop: 18, padding: 30 },
+  emptyIcon: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 17, height: 58, justifyContent: 'center', width: 58 },
+  emptyTitle: { color: colors.ink, fontSize: 17, fontWeight: '800', marginTop: 17 },
+  emptyText: { color: colors.muted, fontSize: 13, lineHeight: 20, marginTop: 8, maxWidth: 300, textAlign: 'center' },
 })

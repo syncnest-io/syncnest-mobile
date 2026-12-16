@@ -11,7 +11,11 @@
     ],
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "io.syncnest.mobile"
+      "bundleIdentifier": "io.syncnest.mobile",
+      "infoPlist": {
+        "UIFileSharingEnabled": true,
+        "LSSupportsOpeningDocumentsInPlace": true
+      }
     },
     "android": {
       "package": "io.syncnest.mobile",
@@ -23,7 +27,8 @@
     "plugins": [
       "expo-secure-store",
       "expo-file-system",
-      "expo-asset"
+      "expo-asset",
+      "expo-font"
     ]
   }
 }
