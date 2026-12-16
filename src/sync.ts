@@ -4,6 +4,7 @@ import type { SyncNestApi } from './api'
 import type {
   RemoteEntry,
   RemoteFolder,
+  SyncedFile,
   SyncFailure,
   SyncIndex,
   SyncIndexEntry,
@@ -39,6 +40,10 @@ export function localFolderUri(folderName: string): string {
 
 export function displayPath(folderName: string): string {
   return `${SYNC_ROOT_DISPLAY}/${sanitizeName(folderName)}`
+}
+
+export function syncIndexUri(folderId: string): string {
+  return indexUri(folderId)
 }
 
 function indexUri(folderId: string): string {
@@ -284,4 +289,27 @@ function safeRelativeOrNull(relativePath: string): string {
   } catch {
     return relativePath
   }
+}
+
+export async function listSyncedFiles(folderId: string, folderName: string): Promise<SyncedFile[]> {
+  const index = await loadIndex(folderId)
+  const root = localFolderUri(folderName)
+  const files: SyncedFile[] = []
+
+  for (const relativePath of Object.keys(index.entries).sort((a, b) => a.localeCompare(b))) {
+    const entry = index.entries[relativePath]
+    const fileUri = `${root}/${relativePath}`
+    let exists = false
+    let size = entry.size
+    try {
+      const info = await FileSystem.getInfoAsync(fileUri, { size: true })
+      exists = info.exists
+      if (info.exists && typeof info.size === 'number') size = info.size
+    } catch {
+      exists = false
+    }
+    files.push({ relativePath, fileUri, size, exists })
+  }
+
+  return files
 }

@@ -74,6 +74,13 @@ export type SyncFailure = {
   message: string
 }
 
+export type SyncedFile = {
+  relativePath: string
+  fileUri: string
+  size: number
+  exists: boolean
+}
+
 export type SyncResult = {
   index: SyncIndex
   downloadedFiles: number

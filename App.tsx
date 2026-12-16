@@ -16,8 +16,8 @@ import { Ionicons } from '@expo/vector-icons'
 
 import { SyncNestApi } from './src/api'
 import { clearSession, loadDirectories, loadSession, saveDirectories, saveSession } from './src/storage'
-import { displayPath, localFolderUri, sanitizeName, syncRemoteFolder } from './src/sync'
-import type { LinkedDirectory, RemoteFolder, Session, SyncProgress } from './src/types'
+import { displayPath, listSyncedFiles, localFolderUri, sanitizeName, syncIndexUri, syncRemoteFolder } from './src/sync'
+import type { LinkedDirectory, RemoteFolder, Session, SyncedFile, SyncProgress } from './src/types'
 
 const DEFAULT_SERVER = 'http://127.0.0.1:8081'
 
@@ -45,6 +45,34 @@ function formatRelative(value?: string): string {
   if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前同步`
   if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前同步`
   return `${date.toLocaleDateString()} 同步`
+}
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let value = bytes
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  return `${unit === 0 || value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`
+}
+
+function safeLocalFolderUri(name: string): string {
+  try {
+    return localFolderUri(name)
+  } catch {
+    return displayPath(name)
+  }
+}
+
+function safeSyncIndexUri(folderId: string): string {
+  try {
+    return syncIndexUri(folderId)
+  } catch {
+    return '仅原生平台可用'
+  }
 }
 
 function progressPercent(progress: SyncProgress | null): number {
@@ -83,6 +111,9 @@ export default function App() {
   const [progress, setProgress] = useState<SyncProgress | null>(null)
   const [syncResult, setSyncResult] = useState('')
   const [syncFailures, setSyncFailures] = useState(0)
+  const [expandedDirectory, setExpandedDirectory] = useState<string | null>(null)
+  const [filesByDirectory, setFilesByDirectory] = useState<Record<string, SyncedFile[]>>({})
+  const [loadingFiles, setLoadingFiles] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [booting, setBooting] = useState(true)
   const [message, setMessage] = useState('')
@@ -147,6 +178,8 @@ export default function App() {
     await clearSession()
     setSession(null)
     setRemoteFolders([])
+    setExpandedDirectory(null)
+    setFilesByDirectory({})
     setSyncTarget(null)
     setProgress(null)
     setSyncResult('')
@@ -191,6 +224,29 @@ export default function App() {
     setProgress(null)
     setSyncResult('')
     setSyncFailures(0)
+  }
+
+  async function loadFilesFor(directory: LinkedDirectory) {
+    setLoadingFiles(directory.id)
+    try {
+      const files = await listSyncedFiles(directory.remoteId, directory.name)
+      setFilesByDirectory((previous) => ({ ...previous, [directory.id]: files }))
+    } catch (error) {
+      setMessage(friendlyError(error))
+    } finally {
+      setLoadingFiles((current) => (current === directory.id ? null : current))
+    }
+  }
+
+  async function handleToggleFiles(directory: LinkedDirectory) {
+    if (expandedDirectory === directory.id) {
+      setExpandedDirectory(null)
+      return
+    }
+    setExpandedDirectory(directory.id)
+    if (!filesByDirectory[directory.id] && loadingFiles !== directory.id) {
+      await loadFilesFor(directory)
+    }
   }
 
   function handleResync(directory: LinkedDirectory) {
@@ -242,6 +298,8 @@ export default function App() {
       const nextDirectories = [linked, ...directories.filter((directory) => directory.remoteId !== linked.remoteId)]
       setDirectories(nextDirectories)
       await saveDirectories(nextDirectories)
+      setExpandedDirectory(linked.id)
+      await loadFilesFor(linked)
 
       const parts = [`下载 ${result.downloadedFiles} 个文件`]
       if (result.skippedFiles > 0) parts.push(`跳过未变化 ${result.skippedFiles} 个`)
@@ -397,22 +455,56 @@ export default function App() {
           </View>
         ) : (
           <View style={styles.directoryList}>
-            {directories.map((directory) => (
-              <View key={directory.id} style={styles.directoryCard}>
-                <View style={styles.folderIcon}><Ionicons name="folder-open-outline" size={22} color={colors.accent} /></View>
-                <View style={styles.directoryInfo}>
-                  <Text style={styles.directoryName}>{directory.name}</Text>
-                  <Text style={styles.directoryPath} numberOfLines={1}>{directory.localPath}</Text>
-                  <View style={styles.statusLine}>
-                    <View style={styles.syncedDot} />
-                    <Text style={styles.statusText}>{formatRelative(directory.lastSyncedAt)}{typeof directory.fileCount === 'number' ? ` · ${directory.fileCount} 个文件` : ''}</Text>
+            {directories.map((directory) => {
+              const expanded = expandedDirectory === directory.id
+              const files = filesByDirectory[directory.id]
+              return (
+                <View key={directory.id} style={styles.syncedCard}>
+                  <View style={styles.syncedHeader}>
+                    <Pressable onPress={() => handleToggleFiles(directory)} style={({ pressed }) => [styles.cardInfoButton, pressed && styles.pressed]}>
+                      <View style={styles.folderIcon}><Ionicons name="folder-open-outline" size={22} color={colors.accent} /></View>
+                      <View style={styles.directoryInfo}>
+                        <Text style={styles.directoryName}>{directory.name}</Text>
+                        <Text style={styles.directoryPath} numberOfLines={1}>{directory.localPath}</Text>
+                        <View style={styles.statusLine}>
+                          <View style={styles.syncedDot} />
+                          <Text style={styles.statusText}>{formatRelative(directory.lastSyncedAt)}{typeof directory.fileCount === 'number' ? ` · ${directory.fileCount} 个文件` : ''}</Text>
+                        </View>
+                      </View>
+                      <Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={17} color={colors.muted} />
+                    </Pressable>
+                    <Pressable onPress={() => handleResync(directory)} disabled={syncing} hitSlop={8} accessibilityLabel={`重新同步 ${directory.name}`} style={({ pressed }) => [styles.cardAction, pressed && styles.pressed, syncing && styles.disabled]}>
+                      <Ionicons name="refresh" size={17} color={colors.accent} />
+                    </Pressable>
                   </View>
+                  {expanded && (
+                    <View style={styles.filePanel}>
+                      <Text style={styles.filePanelTitle}>本机文件{files ? ` · ${files.length}` : ''}</Text>
+                      {loadingFiles === directory.id && <ActivityIndicator color={colors.accent} style={styles.fileLoading} />}
+                      {loadingFiles !== directory.id && files && files.length === 0 && <Text style={styles.fileEmpty}>同步索引里还没有文件。</Text>}
+                      {files?.slice(0, 200).map((file) => (
+                        <View key={file.relativePath} style={styles.fileRow}>
+                          <Ionicons name={file.exists ? 'document-outline' : 'alert-circle-outline'} size={15} color={file.exists ? colors.accent : colors.error} />
+                          <View style={styles.fileInfo}>
+                            <Text style={styles.fileName} numberOfLines={1}>{file.relativePath}</Text>
+                            <Text style={styles.fileUri} numberOfLines={1} selectable>{file.fileUri}</Text>
+                          </View>
+                          <Text style={styles.fileSize}>{formatBytes(file.size)}</Text>
+                        </View>
+                      ))}
+                      {files && files.length > 200 && <Text style={styles.fileEmpty}>仅显示前 200 个文件</Text>}
+                      <View style={styles.storageBox}>
+                        <Text style={styles.storageTitle}>存储位置</Text>
+                        <Text style={styles.storageLabel}>目录</Text>
+                        <Text style={styles.storagePath} numberOfLines={3} selectable>{directory.localUri ?? safeLocalFolderUri(directory.name)}</Text>
+                        <Text style={styles.storageLabel}>同步索引</Text>
+                        <Text style={styles.storagePath} numberOfLines={2} selectable>{safeSyncIndexUri(directory.remoteId)}</Text>
+                      </View>
+                    </View>
+                  )}
                 </View>
-                <Pressable onPress={() => handleResync(directory)} disabled={syncing} hitSlop={8} accessibilityLabel={`重新同步 ${directory.name}`} style={({ pressed }) => [styles.cardAction, pressed && styles.pressed, syncing && styles.disabled]}>
-                  <Ionicons name="refresh" size={17} color={colors.accent} />
-                </Pressable>
-              </View>
-            ))}
+              )
+            })}
           </View>
         )}
 
@@ -499,6 +591,22 @@ const styles = StyleSheet.create({
   statusMuted: { color: colors.muted, fontSize: 11, fontWeight: '600' },
   syncedDot: { backgroundColor: '#42A67A', borderRadius: 3, height: 6, width: 6 },
   cardAction: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 10, height: 34, justifyContent: 'center', marginLeft: 8, width: 34 },
+  syncedCard: { backgroundColor: colors.panel, borderColor: colors.line, borderRadius: 15, borderWidth: 1, padding: 15 },
+  syncedHeader: { alignItems: 'center', flexDirection: 'row' },
+  cardInfoButton: { alignItems: 'center', flex: 1, flexDirection: 'row', minWidth: 0 },
+  filePanel: { borderTopColor: colors.line, borderTopWidth: 1, marginTop: 13, paddingTop: 13 },
+  filePanelTitle: { color: colors.ink, fontSize: 13, fontWeight: '800' },
+  fileLoading: { marginTop: 12 },
+  fileEmpty: { color: colors.muted, fontSize: 12, marginTop: 10 },
+  fileRow: { alignItems: 'center', flexDirection: 'row', gap: 8, marginTop: 11 },
+  fileInfo: { flex: 1, minWidth: 0 },
+  fileName: { color: colors.ink, fontSize: 12, fontWeight: '600' },
+  fileUri: { color: colors.muted, fontSize: 10, marginTop: 3 },
+  fileSize: { color: colors.muted, fontSize: 11, marginLeft: 4 },
+  storageBox: { backgroundColor: '#F6F8F7', borderRadius: 10, marginTop: 14, padding: 11 },
+  storageTitle: { color: colors.ink, fontSize: 12, fontWeight: '800', marginBottom: 4 },
+  storageLabel: { color: colors.muted, fontSize: 10, fontWeight: '700', marginTop: 7 },
+  storagePath: { color: colors.accentDark, fontSize: 10, lineHeight: 15, marginTop: 3 },
   emptyInline: { backgroundColor: '#F1F7F4', borderRadius: 12, marginTop: 18, padding: 16 },
   emptyState: { alignItems: 'center', backgroundColor: colors.panel, borderColor: colors.line, borderRadius: 16, borderWidth: 1, marginTop: 18, padding: 30 },
   emptyIcon: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 17, height: 58, justifyContent: 'center', width: 58 },

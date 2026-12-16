@@ -21,6 +21,7 @@ npm run start
   `PrepareDownload` 并用 Bearer token 下载到手机 `Documents/SyncNest/<目录名>`
 - 按 revision / contentHash 做增量同步，重复同步只下载变化的文件，并清理服务器上已删除的文件
 - 本地同步索引保存在应用文档目录的 `.syncnest/index/<folderId>.json`，关联记录保存在 SecureStore
+- 已同步目录卡片可展开查看本机文件列表、每个文件的完整 `file://` 路径、目录位置与索引位置，方便调试
 - 可通过 `DesktopService/AddFolder` 在服务器上新建空目录
 - iOS 已开启 `UIFileSharingEnabled` 与 `LSSupportsOpeningDocumentsInPlace`，同步文件可在「文件」App 的 SyncNest 文件夹中查看
 
