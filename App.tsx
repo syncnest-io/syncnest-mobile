@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ActivityIndicator,
+  AppState,
+  Alert,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -15,9 +17,9 @@ import {
 import { Ionicons } from '@expo/vector-icons'
 
 import { SyncNestApi } from './src/api'
-import { clearSession, loadDirectories, loadSession, saveDirectories, saveSession } from './src/storage'
+import { clearSession, loadDirectories, loadSession, loadTransferHistory, saveDirectories, saveSession, saveTransferHistory } from './src/storage'
 import { displayPath, listSyncedFiles, localFolderUri, sanitizeName, syncIndexUri, syncRemoteFolder } from './src/sync'
-import type { LinkedDirectory, RemoteFolder, Session, SyncedFile, SyncProgress } from './src/types'
+import type { DeviceSession, LinkedDirectory, RemoteEntry, RemoteFolder, Session, SyncedFile, SyncFailure, SyncProgress, TransferRecord } from './src/types'
 
 const DEFAULT_SERVER = 'http://127.0.0.1:8081'
 
@@ -91,9 +93,13 @@ function progressLabel(progress: SyncProgress | null): string {
       : '正在扫描服务器目录…'
   }
   if (progress.phase === 'done') return '同步完成'
+  const fileProgress = progress.currentFileBytesTotal && progress.currentFileBytesTotal > 0
+    ? ` · ${formatBytes(progress.currentFileBytesDownloaded)} / ${formatBytes(progress.currentFileBytesTotal)}`
+    : ''
+  const attempt = progress.attempt && progress.attempt > 1 ? ` · 第 ${progress.attempt} 次尝试` : ''
   return progress.currentPath
-    ? `正在下载 ${progress.completedFiles}/${progress.totalFiles} · ${progress.currentPath}`
-    : `正在下载 ${progress.completedFiles}/${progress.totalFiles}`
+    ? `正在下载 ${progress.completedFiles}/${progress.totalFiles} · ${progress.currentPath}${fileProgress}${attempt}`
+    : `正在下载 ${progress.completedFiles}/${progress.totalFiles}${attempt}`
 }
 
 export default function App() {
@@ -111,16 +117,71 @@ export default function App() {
   const [progress, setProgress] = useState<SyncProgress | null>(null)
   const [syncResult, setSyncResult] = useState('')
   const [syncFailures, setSyncFailures] = useState(0)
+  const [syncFailureItems, setSyncFailureItems] = useState<SyncFailure[]>([])
   const [expandedDirectory, setExpandedDirectory] = useState<string | null>(null)
   const [filesByDirectory, setFilesByDirectory] = useState<Record<string, SyncedFile[]>>({})
   const [loadingFiles, setLoadingFiles] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [booting, setBooting] = useState(true)
   const [message, setMessage] = useState('')
+  const [serverState, setServerState] = useState<'checking' | 'online' | 'offline'>('checking')
+  const [serverLatency, setServerLatency] = useState<number | null>(null)
+  const [serverVersion, setServerVersion] = useState('')
+  const [appMode, setAppMode] = useState<'home' | 'browser' | 'transfers' | 'settings'>('home')
+  const [browserFolder, setBrowserFolder] = useState<RemoteFolder | null>(null)
+  const [browserPath, setBrowserPath] = useState('')
+  const [browserCrumbs, setBrowserCrumbs] = useState<Array<{ path: string; id: string; name: string }>>([])
+  const [browserEntries, setBrowserEntries] = useState<RemoteEntry[]>([])
+  const [browserSearch, setBrowserSearch] = useState('')
+  const [browserSort, setBrowserSort] = useState<'name' | 'size' | 'modifiedAt'>('name')
+  const [browserLoading, setBrowserLoading] = useState(false)
+  const [browserMessage, setBrowserMessage] = useState('')
+  const [newRemoteDirectoryName, setNewRemoteDirectoryName] = useState('')
+  const [editingFolder, setEditingFolder] = useState<RemoteFolder | null>(null)
+  const [editingFolderName, setEditingFolderName] = useState('')
+  const [editingEntry, setEditingEntry] = useState<RemoteEntry | null>(null)
+  const [editingEntryName, setEditingEntryName] = useState('')
+  const [deletingFolderId, setDeletingFolderId] = useState<string | null>(null)
+  const [deletingEntryId, setDeletingEntryId] = useState<string | null>(null)
+  const [transferHistory, setTransferHistory] = useState<TransferRecord[]>([])
+  const [uploadingFile, setUploadingFile] = useState<string | null>(null)
+  const [deviceSessions, setDeviceSessions] = useState<DeviceSession[]>([])
+  const [settingsLoading, setSettingsLoading] = useState(false)
+  const [settingsMessage, setSettingsMessage] = useState('')
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+
+  const handleSessionRefreshed = useCallback(async (tokens: { accessToken: string; refreshToken: string }) => {
+    setSession((current) => {
+      if (!current) return current
+      const next = { ...current, ...tokens }
+      void saveSession(next)
+      return next
+    })
+  }, [])
+
+  const handleSessionExpired = useCallback(async () => {
+    await clearSession()
+    setSession(null)
+    setRemoteFolders([])
+    setSyncing(false)
+    setSyncTarget(null)
+    setProgress(null)
+    setSyncResult('')
+    setSyncFailures(0)
+    setSyncFailureItems([])
+    setMessage('登录已过期，请重新登录')
+  }, [])
 
   const api = useMemo(
-    () => new SyncNestApi({ baseUrl: serverUrl, accessToken: session?.accessToken }),
-    [serverUrl, session?.accessToken],
+    () => new SyncNestApi({
+      baseUrl: serverUrl,
+      accessToken: session?.accessToken,
+      refreshToken: session?.refreshToken,
+      onSessionRefreshed: handleSessionRefreshed,
+      onSessionExpired: handleSessionExpired,
+    }),
+    [handleSessionExpired, handleSessionRefreshed, serverUrl, session?.accessToken, session?.refreshToken],
   )
 
   const refreshFolders = useCallback(async () => {
@@ -138,11 +199,24 @@ export default function App() {
         if (storedSession.serverUrl) setServerUrl(storedSession.serverUrl)
         setSession(storedSession)
         try {
-          const storedApi = new SyncNestApi({ baseUrl: storedSession.serverUrl ?? DEFAULT_SERVER, accessToken: storedSession.accessToken })
+          const storedApi = new SyncNestApi({
+            baseUrl: storedSession.serverUrl ?? DEFAULT_SERVER,
+            accessToken: storedSession.accessToken,
+            refreshToken: storedSession.refreshToken,
+            onSessionRefreshed: async (tokens) => {
+              const next = { ...storedSession, ...tokens }
+              await saveSession(next)
+              if (mounted) setSession(next)
+            },
+          })
           await storedApi.currentUser()
-        } catch {
-          await clearSession()
-          if (mounted) setSession(null)
+        } catch (error) {
+          if (error instanceof Error && error.message === '登录已过期，请重新登录') {
+            await clearSession()
+            if (mounted) setSession(null)
+          } else if (mounted) {
+            setMessage('暂时无法连接服务器，已保留登录状态')
+          }
         }
       })
       .catch(() => undefined)
@@ -153,7 +227,41 @@ export default function App() {
   useEffect(() => {
     if (!session) return
     refreshFolders().catch(() => setMessage('无法加载远端目录，检查服务器地址后重试'))
+    loadTransferHistory().then(setTransferHistory).catch(() => undefined)
   }, [session, refreshFolders])
+
+  const checkServer = useCallback(async () => {
+    if (!session) {
+      setServerState('checking')
+      setServerLatency(null)
+      return
+    }
+    const startedAt = Date.now()
+    setServerState('checking')
+    try {
+      const status = await api.ping()
+      await api.currentUser()
+      await refreshFolders()
+      setServerLatency(Date.now() - startedAt)
+      setServerVersion(status.serverVersion)
+      setServerState('online')
+    } catch {
+      setServerState('offline')
+    }
+  }, [api, refreshFolders, session])
+
+  useEffect(() => {
+    if (!session) return
+    void checkServer()
+    const interval = setInterval(() => void checkServer(), 30_000)
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void checkServer()
+    })
+    return () => {
+      clearInterval(interval)
+      subscription.remove()
+    }
+  }, [checkServer, session])
 
   async function handleLogin() {
     if (!serverUrl.trim() || !username.trim() || !password) {
@@ -175,15 +283,20 @@ export default function App() {
   }
 
   async function handleLogout() {
+    await api.logout().catch(() => undefined)
     await clearSession()
     setSession(null)
     setRemoteFolders([])
     setExpandedDirectory(null)
     setFilesByDirectory({})
+    setSyncing(false)
     setSyncTarget(null)
     setProgress(null)
     setSyncResult('')
+    setSyncFailures(0)
+    setSyncFailureItems([])
     setMessage('')
+    setServerState('checking')
   }
 
   async function handleCreateRemoteFolder() {
@@ -207,6 +320,264 @@ export default function App() {
     }
   }
 
+  async function loadBrowserDirectory(folder: RemoteFolder, path: string, crumbs: Array<{ path: string; id: string; name: string }>) {
+    setBrowserLoading(true)
+    setBrowserMessage('')
+    try {
+      const entries = await api.listDirectory(folder.id, path)
+      setBrowserFolder(folder)
+      setBrowserPath(path)
+      setBrowserCrumbs(crumbs)
+      setBrowserEntries(entries)
+    } catch (error) {
+      setBrowserMessage(friendlyError(error))
+    } finally {
+      setBrowserLoading(false)
+    }
+  }
+
+  function openBrowser(folder: RemoteFolder) {
+    setAppMode('browser')
+    setBrowserSearch('')
+    setNewRemoteDirectoryName('')
+    void loadBrowserDirectory(folder, '', [{ path: '', id: '', name: folder.name }])
+  }
+
+  function openBrowserEntry(entry: RemoteEntry) {
+    if (entry.kind !== 'directory' || !browserFolder) return
+    void loadBrowserDirectory(browserFolder, entry.relativePath, [
+      ...browserCrumbs,
+      { path: entry.relativePath, id: entry.id, name: entry.name },
+    ])
+  }
+
+  function openBrowserCrumb(index: number) {
+    if (!browserFolder) return
+    const crumb = browserCrumbs[index]
+    void loadBrowserDirectory(browserFolder, crumb.path, browserCrumbs.slice(0, index + 1))
+  }
+
+  async function handleCreateRemoteDirectory() {
+    const name = newRemoteDirectoryName.trim()
+    if (!browserFolder || !name) {
+      setBrowserMessage('请填写目录名称')
+      return
+    }
+    try {
+      const parent = browserCrumbs[browserCrumbs.length - 1]
+      await api.addDirectory(browserFolder.id, parent?.id || undefined, name)
+      setNewRemoteDirectoryName('')
+      await loadBrowserDirectory(browserFolder, browserPath, browserCrumbs)
+      setMessage(`已创建远端目录「${name}」`)
+    } catch (error) {
+      setBrowserMessage(friendlyError(error))
+    }
+  }
+
+  async function handleRenameFolder() {
+    const name = editingFolderName.trim()
+    if (!editingFolder || !name) return
+    setBusy(true)
+    try {
+      const renamed = await api.renameFolder(editingFolder.id, name, editingFolder.revision)
+      setRemoteFolders((current) => current.map((folder) => folder.id === renamed.id ? renamed : folder))
+      if (browserFolder?.id === renamed.id) {
+        setBrowserFolder(renamed)
+        setBrowserCrumbs((current) => current.map((crumb, index) => index === 0 ? { ...crumb, name: renamed.name } : crumb))
+      }
+      setEditingFolder(null)
+    } catch (error) {
+      setMessage(friendlyError(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleDeleteFolder(folder: RemoteFolder) {
+    const confirmed = await new Promise<boolean>((resolve) => {
+      Alert.alert('删除服务器目录', `确定删除「${folder.name}」吗？目录中的远端文件也会被删除。`, [
+        { text: '取消', style: 'cancel', onPress: () => resolve(false) },
+        { text: '删除', style: 'destructive', onPress: () => resolve(true) },
+      ], { onDismiss: () => resolve(false) })
+    })
+    if (!confirmed) return
+    setDeletingFolderId(folder.id)
+    try {
+      await api.deleteFolder(folder.id, folder.revision)
+      setRemoteFolders((current) => current.filter((item) => item.id !== folder.id))
+      setDirectories((current) => current.filter((item) => item.remoteId !== folder.id))
+      if (browserFolder?.id === folder.id) {
+        setBrowserFolder(null)
+        setAppMode('home')
+      }
+      setMessage(`已删除远端目录「${folder.name}」`)
+    } catch (error) {
+      setMessage(friendlyError(error))
+    } finally {
+      setDeletingFolderId(null)
+    }
+  }
+
+  async function handleRenameRemoteEntry() {
+    const name = editingEntryName.trim()
+    if (!browserFolder || !editingEntry || !name) return
+    try {
+      await api.moveEntry(browserFolder.id, editingEntry.id, editingEntry.revision, editingEntry.parentId, name)
+      setEditingEntry(null)
+      await loadBrowserDirectory(browserFolder, browserPath, browserCrumbs)
+    } catch (error) {
+      setBrowserMessage(friendlyError(error))
+    }
+  }
+
+  async function handleDeleteRemoteEntry(entry: RemoteEntry) {
+    if (!browserFolder) return
+    const confirmed = await new Promise<boolean>((resolve) => {
+      Alert.alert('删除远端项目', `确定删除「${entry.name}」吗？`, [
+        { text: '取消', style: 'cancel', onPress: () => resolve(false) },
+        { text: '删除', style: 'destructive', onPress: () => resolve(true) },
+      ], { onDismiss: () => resolve(false) })
+    })
+    if (!confirmed) return
+    setDeletingEntryId(entry.id)
+    try {
+      await api.deleteEntry(browserFolder.id, entry.id, entry.revision)
+      await loadBrowserDirectory(browserFolder, browserPath, browserCrumbs)
+    } catch (error) {
+      setBrowserMessage(friendlyError(error))
+    } finally {
+      setDeletingEntryId(null)
+    }
+  }
+
+  async function addTransferRecord(record: TransferRecord): Promise<void> {
+    setTransferHistory((current) => {
+      const next = [record, ...current].slice(0, 100)
+      void saveTransferHistory(next)
+      return next
+    })
+  }
+
+  async function handleUploadFile(directory: LinkedDirectory, file: SyncedFile) {
+    if (!session || !file.exists || !file.contentHash || uploadingFile) return
+    const folder = remoteFolders.find((item) => item.id === directory.remoteId)
+    if (!folder) {
+      setMessage('服务器上已不存在这个目录')
+      return
+    }
+    const startedAt = new Date().toISOString()
+    const pathParts = file.relativePath.split('/')
+    const name = pathParts[pathParts.length - 1] || file.relativePath
+    setUploadingFile(file.relativePath)
+    let uploadId = ''
+    try {
+      const prepared = await api.prepareUpload({
+        folderId: folder.id,
+        parentId: file.parentId,
+        name,
+        size: file.size,
+        contentHash: file.contentHash,
+        expectedRevision: file.revision,
+        expectedEntryId: file.entryId,
+        expectedContentHash: file.contentHash,
+      })
+      uploadId = prepared.uploadId
+      if (!prepared.uploadSkipped) {
+        await api.uploadFile(prepared.uploadUrl, file.fileUri, session.accessToken, file.size, prepared.receivedSize)
+      }
+      await api.completeUpload(prepared.uploadId)
+      await addTransferRecord({
+        id: `${Date.now()}-${file.relativePath}`,
+        direction: 'upload',
+        name,
+        path: file.relativePath,
+        size: file.size,
+        state: 'success',
+        detail: '上传完成',
+        startedAt,
+        finishedAt: new Date().toISOString(),
+      })
+      setMessage(`已上传「${file.relativePath}」`)
+      if (browserFolder?.id === folder.id) await loadBrowserDirectory(browserFolder, browserPath, browserCrumbs)
+    } catch (error) {
+      if (uploadId) await api.abortUpload(uploadId).catch(() => undefined)
+      await addTransferRecord({
+        id: `${Date.now()}-${file.relativePath}`,
+        direction: 'upload',
+        name,
+        path: file.relativePath,
+        size: file.size,
+        state: 'error',
+        detail: friendlyError(error),
+        startedAt,
+        finishedAt: new Date().toISOString(),
+      })
+      setMessage(`上传失败：${friendlyError(error)}`)
+    } finally {
+      setUploadingFile(null)
+    }
+  }
+
+  async function handleUploadDirectory(directory: LinkedDirectory, files: SyncedFile[]) {
+    for (const file of files) {
+      if (!file.exists || !file.contentHash) continue
+      await handleUploadFile(directory, file)
+    }
+  }
+
+  async function loadDeviceSessions() {
+    setSettingsLoading(true)
+    setSettingsMessage('')
+    try {
+      setDeviceSessions(await api.listSessions())
+    } catch (error) {
+      setSettingsMessage(friendlyError(error))
+    } finally {
+      setSettingsLoading(false)
+    }
+  }
+
+  async function handleChangePassword() {
+    if (!currentPassword || !newPassword) {
+      setSettingsMessage('请填写当前密码和新密码')
+      return
+    }
+    setSettingsLoading(true)
+    setSettingsMessage('')
+    try {
+      const next = await api.changePassword(currentPassword, newPassword)
+      await saveSession(next)
+      setSession(next)
+      setCurrentPassword('')
+      setNewPassword('')
+      setSettingsMessage('密码已更新，其他登录会话已失效')
+      await loadDeviceSessions()
+    } catch (error) {
+      setSettingsMessage(friendlyError(error))
+    } finally {
+      setSettingsLoading(false)
+    }
+  }
+
+  async function handleRevokeSession(sessionId: string) {
+    try {
+      await api.revokeSession(sessionId)
+      setDeviceSessions((current) => current.filter((item) => item.id !== sessionId))
+    } catch (error) {
+      setSettingsMessage(friendlyError(error))
+    }
+  }
+
+  async function handleRevokeOtherSessions() {
+    try {
+      await api.revokeOtherSessions()
+      await loadDeviceSessions()
+      setSettingsMessage('已退出其他设备')
+    } catch (error) {
+      setSettingsMessage(friendlyError(error))
+    }
+  }
+
   function handleOpenSync(folder: RemoteFolder) {
     if (syncing) return
     const existing = directories.find((directory) => directory.remoteId === folder.id)
@@ -215,6 +586,7 @@ export default function App() {
     setProgress(null)
     setSyncResult('')
     setSyncFailures(0)
+    setSyncFailureItems([])
     setMessage('')
   }
 
@@ -224,6 +596,7 @@ export default function App() {
     setProgress(null)
     setSyncResult('')
     setSyncFailures(0)
+    setSyncFailureItems([])
   }
 
   async function loadFilesFor(directory: LinkedDirectory) {
@@ -258,7 +631,7 @@ export default function App() {
     handleOpenSync(folder)
   }
 
-  async function handleStartSync() {
+  async function handleStartSync(retryPaths?: string[]) {
     if (!syncTarget || !session || syncing) return
     const name = sanitizeName(syncName)
     if (!syncName.trim()) {
@@ -275,12 +648,15 @@ export default function App() {
     setMessage('')
     setSyncResult('')
     setSyncFailures(0)
+    setSyncFailureItems([])
+    const startedAt = new Date().toISOString()
     try {
       const result = await syncRemoteFolder({
         api,
         accessToken: session.accessToken,
         folder: syncTarget,
         folderName: name,
+        retryPaths,
         onProgress: setProgress,
       })
       const existing = directories.find((directory) => directory.remoteId === syncTarget.id)
@@ -307,12 +683,37 @@ export default function App() {
       if (result.failures.length > 0) parts.push(`${result.failures.length} 个失败（${result.failures[0].path}）`)
       setSyncResult(`同步完成：${parts.join('，')}`)
       setSyncFailures(result.failures.length)
+      setSyncFailureItems(result.failures)
+      await addTransferRecord({
+        id: `${Date.now()}-download-${syncTarget.id}`,
+        direction: 'download',
+        name: syncTarget.name,
+        path: displayPath(name),
+        size: result.totalBytes,
+        state: result.failures.length > 0 ? 'error' : 'success',
+        detail: result.failures.length > 0 ? `${result.downloadedFiles} 个文件完成，${result.failures.length} 个失败` : `下载完成，共 ${result.downloadedFiles} 个文件`,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+      })
     } catch (error) {
       setMessage(friendlyError(error))
     } finally {
       setSyncing(false)
     }
   }
+
+  useEffect(() => {
+    if (session && appMode === 'settings') void loadDeviceSessions()
+  }, [appMode, session])
+
+  const visibleBrowserEntries = browserEntries
+    .filter((entry) => entry.name.toLocaleLowerCase().includes(browserSearch.trim().toLocaleLowerCase()))
+    .sort((left, right) => {
+      if (browserSort === 'size') return right.size - left.size
+      if (browserSort === 'modifiedAt') return (right.modifiedAt ?? '').localeCompare(left.modifiedAt ?? '')
+      if (left.kind !== right.kind) return left.kind === 'directory' ? -1 : 1
+      return left.name.localeCompare(right.name, 'zh-CN', { numeric: true, sensitivity: 'base' })
+    })
 
   if (booting) {
     return <View style={styles.center}><ActivityIndicator color={colors.accent} /><Text style={styles.loadingText}>正在准备 SyncNest</Text></View>
@@ -357,7 +758,70 @@ export default function App() {
           <View><Text style={styles.eyebrow}>SYNCNEST MOBILE</Text><Text style={styles.pageTitle}>我的目录</Text></View>
           <Pressable onPress={handleLogout} accessibilityLabel="退出登录" hitSlop={10} style={styles.avatar}><Text style={styles.avatarText}>{initials(session.user.displayName || session.user.username)}</Text></Pressable>
         </View>
-        <View style={styles.profileLine}><View style={styles.onlineDot} /><Text style={styles.profileText}>{session.user.displayName || session.user.username} · 已连接</Text><Text style={styles.serverText}>{serverUrl.replace(/^https?:\/\//, '')}</Text></View>
+        <Pressable onPress={() => void checkServer()} style={({ pressed }) => [styles.profileLine, pressed && styles.pressed]} accessibilityLabel="检查服务器状态">
+          <View style={[styles.onlineDot, serverState === 'offline' && styles.offlineDot, serverState === 'checking' && styles.checkingDot]} />
+          <Text style={styles.profileText}>
+            {session.user.displayName || session.user.username} · {serverState === 'online' ? '已连接' : serverState === 'checking' ? '检查中' : '服务器离线'}
+          </Text>
+          <Text style={styles.serverText}>
+            {serverUrl.replace(/^https?:\/\//, '')}{serverVersion ? ` · v${serverVersion}` : ''}{serverLatency !== null ? ` · ${serverLatency}ms` : ''}
+          </Text>
+        </Pressable>
+        <View style={styles.navBar}>
+          <Pressable onPress={() => setAppMode('home')} style={[styles.navButton, appMode === 'home' && styles.navButtonActive]} accessibilityLabel="我的目录"><Ionicons name="folder-outline" size={16} color={appMode === 'home' ? colors.white : colors.accent} /><Text style={[styles.navButtonText, appMode === 'home' && styles.navButtonTextActive]}>目录</Text></Pressable>
+          <Pressable onPress={() => setAppMode('browser')} style={[styles.navButton, appMode === 'browser' && styles.navButtonActive]} accessibilityLabel="远端浏览器"><Ionicons name="search-outline" size={16} color={appMode === 'browser' ? colors.white : colors.accent} /><Text style={[styles.navButtonText, appMode === 'browser' && styles.navButtonTextActive]}>浏览</Text></Pressable>
+          <Pressable onPress={() => setAppMode('transfers')} style={[styles.navButton, appMode === 'transfers' && styles.navButtonActive]} accessibilityLabel="传输记录"><Ionicons name="swap-vertical-outline" size={16} color={appMode === 'transfers' ? colors.white : colors.accent} /><Text style={[styles.navButtonText, appMode === 'transfers' && styles.navButtonTextActive]}>传输</Text></Pressable>
+          <Pressable onPress={() => setAppMode('settings')} style={[styles.navButton, appMode === 'settings' && styles.navButtonActive]} accessibilityLabel="账号设置"><Ionicons name="settings-outline" size={16} color={appMode === 'settings' ? colors.white : colors.accent} /><Text style={[styles.navButtonText, appMode === 'settings' && styles.navButtonTextActive]}>设置</Text></Pressable>
+        </View>
+        {appMode === 'transfers' ? (
+          <View style={styles.featurePanel}>
+            <View style={styles.featureHeader}><View><Text style={styles.sectionTitle}>传输</Text><Text style={styles.sectionHint}>上传和下载记录</Text></View><Pressable onPress={() => setAppMode('home')} accessibilityLabel="返回目录"><Ionicons name="close" size={20} color={colors.muted} /></Pressable></View>
+            {uploadingFile && <View style={styles.transferActive}><ActivityIndicator color={colors.accent} /><Text style={styles.transferActiveText}>正在上传 {uploadingFile}</Text></View>}
+            {transferHistory.length === 0 ? <Text style={styles.fileEmpty}>还没有传输记录。</Text> : transferHistory.map((record) => (
+              <View key={record.id} style={styles.transferRow}>
+                <Ionicons name={record.direction === 'upload' ? 'cloud-upload-outline' : 'cloud-download-outline'} size={18} color={record.state === 'success' ? colors.accent : colors.error} />
+                <View style={styles.failureCopy}><Text style={styles.fileName} numberOfLines={1}>{record.name}</Text><Text style={styles.fileUri} numberOfLines={2}>{record.detail} · {formatDate(record.finishedAt)}</Text></View>
+                <Text style={styles.fileSize}>{formatBytes(record.size)}</Text>
+              </View>
+            ))}
+            {transferHistory.length > 0 && <Pressable onPress={() => { setTransferHistory([]); void saveTransferHistory([]) }} style={styles.secondaryButton}><Ionicons name="trash-outline" size={16} color={colors.error} /><Text style={styles.secondaryButtonTextDanger}>清空记录</Text></Pressable>}
+          </View>
+        ) : appMode === 'settings' ? (
+          <View style={styles.featurePanel}>
+            <View style={styles.featureHeader}><View><Text style={styles.sectionTitle}>账号与设置</Text><Text style={styles.sectionHint}>{session.user.displayName || session.user.username}</Text></View><Pressable onPress={() => setAppMode('home')} accessibilityLabel="返回目录"><Ionicons name="close" size={20} color={colors.muted} /></Pressable></View>
+            <Text style={styles.panelTitle}>账号</Text>
+            <Text style={styles.settingsValue}>@{session.user.username} · {session.user.role || 'user'}</Text>
+            <Text style={styles.label}>当前密码</Text><TextInput secureTextEntry value={currentPassword} onChangeText={setCurrentPassword} placeholder="输入当前密码" placeholderTextColor={colors.muted} style={styles.input} />
+            <Text style={styles.label}>新密码</Text><TextInput secureTextEntry value={newPassword} onChangeText={setNewPassword} placeholder="输入新密码" placeholderTextColor={colors.muted} style={styles.input} />
+            <Pressable disabled={settingsLoading} onPress={() => void handleChangePassword()} style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed, settingsLoading && styles.disabled]}><Text style={styles.primaryButtonText}>修改密码</Text><Ionicons name="lock-closed-outline" size={17} color={colors.white} /></Pressable>
+            {settingsMessage && <Text style={styles.settingsMessage}>{settingsMessage}</Text>}
+            <View style={styles.settingsDivider} />
+            <View style={styles.featureHeader}><Text style={styles.panelTitle}>设备会话</Text><Pressable onPress={() => void loadDeviceSessions()} accessibilityLabel="刷新设备会话"><Ionicons name="refresh" size={18} color={colors.accent} /></Pressable></View>
+            {deviceSessions.length === 0 ? <Text style={styles.fileEmpty}>{settingsLoading ? '正在读取设备会话…' : '暂无设备会话'}</Text> : deviceSessions.map((device) => (
+              <View key={device.id} style={styles.deviceRow}><View style={styles.failureCopy}><Text style={styles.fileName}>{device.deviceName || device.platform}{device.current ? ' · 当前设备' : ''}</Text><Text style={styles.fileUri}>{device.platform} · {formatDate(device.lastSeenAt)}</Text></View>{!device.current && <Pressable onPress={() => void handleRevokeSession(device.id)} accessibilityLabel={`退出 ${device.deviceName}`}><Text style={styles.retryText}>退出</Text></Pressable>}</View>
+            ))}
+            {deviceSessions.some((device) => !device.current) && <Pressable onPress={() => void handleRevokeOtherSessions()} style={styles.secondaryButton}><Ionicons name="log-out-outline" size={16} color={colors.error} /><Text style={styles.secondaryButtonTextDanger}>退出其他设备</Text></Pressable>}
+          </View>
+        ) : appMode === 'browser' ? (
+          <View style={styles.featurePanel}>
+            <View style={styles.featureHeader}><View><Text style={styles.sectionTitle}>{browserFolder?.name || '远端浏览器'}</Text><Text style={styles.sectionHint}>查看和管理服务器文件</Text></View><Pressable onPress={() => setAppMode('home')} accessibilityLabel="返回目录"><Ionicons name="close" size={20} color={colors.muted} /></Pressable></View>
+            {!browserFolder ? <View>{remoteFolders.length === 0 ? <Text style={styles.fileEmpty}>服务器上还没有目录。</Text> : <><Text style={styles.fileEmpty}>选择一个服务器目录开始浏览。</Text>{remoteFolders.map((folder) => <Pressable key={folder.id} onPress={() => openBrowser(folder)} style={styles.browserFolderChoice}><Ionicons name="folder-outline" size={18} color={colors.accent} /><Text style={styles.fileName}>{folder.name}</Text></Pressable>)}</>}</View> : <>
+              <View style={styles.breadcrumbs}>{browserCrumbs.map((crumb, index) => <Pressable key={crumb.path || 'root'} onPress={() => openBrowserCrumb(index)}><Text style={styles.breadcrumbText}>{index > 0 ? ' / ' : ''}{crumb.name}</Text></Pressable>)}</View>
+              <TextInput value={browserSearch} onChangeText={setBrowserSearch} placeholder="搜索当前目录" placeholderTextColor={colors.muted} style={styles.input} />
+              <View style={styles.browserTools}><TextInput value={newRemoteDirectoryName} onChangeText={setNewRemoteDirectoryName} placeholder="新建子目录" placeholderTextColor={colors.muted} style={[styles.input, styles.browserNameInput]} /><Pressable onPress={() => void handleCreateRemoteDirectory()} style={styles.smallAction}><Ionicons name="add" size={17} color={colors.white} /><Text style={styles.smallActionText}>新建</Text></Pressable><Pressable onPress={() => setBrowserSort((sort) => sort === 'name' ? 'size' : sort === 'size' ? 'modifiedAt' : 'name')} style={styles.sortButton}><Ionicons name="swap-vertical" size={16} color={colors.accent} /><Text style={styles.sortButtonText}>{browserSort === 'name' ? '名称' : browserSort === 'size' ? '大小' : '日期'}</Text></Pressable></View>
+              {!!browserMessage && <Text style={styles.errorText}>{browserMessage}</Text>}
+              {browserLoading ? <ActivityIndicator color={colors.accent} style={styles.fileLoading} /> : visibleBrowserEntries.length === 0 ? <Text style={styles.fileEmpty}>当前目录没有匹配项目。</Text> : visibleBrowserEntries.map((entry) => (
+                <View key={entry.id || entry.relativePath} style={styles.remoteEntryRow}>
+                  <Pressable onPress={() => openBrowserEntry(entry)} style={styles.remoteEntryMain}><Ionicons name={entry.kind === 'directory' ? 'folder-outline' : 'document-outline'} size={20} color={colors.accent} /><View style={styles.failureCopy}><Text style={styles.fileName}>{entry.name}</Text><Text style={styles.fileUri}>{entry.kind === 'directory' ? '目录' : `${formatBytes(entry.size)} · ${formatDate(entry.modifiedAt)}`}</Text></View></Pressable>
+                  <Pressable onPress={() => { setEditingEntry(entry); setEditingEntryName(entry.name) }} accessibilityLabel={`重命名 ${entry.name}`}><Ionicons name="pencil-outline" size={16} color={colors.accent} /></Pressable>
+                  <Pressable onPress={() => void handleDeleteRemoteEntry(entry)} disabled={deletingEntryId === entry.id} accessibilityLabel={`删除 ${entry.name}`}><Ionicons name="trash-outline" size={16} color={colors.error} /></Pressable>
+                </View>
+              ))}
+              {editingEntry && <View style={styles.inlineEdit}><TextInput value={editingEntryName} onChangeText={setEditingEntryName} style={[styles.input, styles.browserNameInput]} /><Pressable onPress={() => void handleRenameRemoteEntry()} style={styles.smallAction}><Text style={styles.smallActionText}>保存</Text></Pressable><Pressable onPress={() => setEditingEntry(null)}><Text style={styles.retryText}>取消</Text></Pressable></View>}
+            </>}
+          </View>
+        ) : (
+        <>
         <View style={styles.summary}>
           <View><Text style={styles.summaryLabel}>已同步目录</Text><Text style={styles.summaryValue}>{directories.length}</Text></View>
           <View style={styles.summaryDivider} />
@@ -401,12 +865,35 @@ export default function App() {
               </View>
             )}
             {!syncing && !!syncResult && (
-              <View style={styles.resultBox}>
-                <Ionicons name={syncFailures > 0 ? 'alert-circle-outline' : 'checkmark-circle'} size={17} color={syncFailures > 0 ? colors.error : colors.accent} />
-                <Text style={[styles.resultText, syncFailures > 0 && styles.resultTextError]}>{syncResult}</Text>
+              <View>
+                <View style={styles.resultBox}>
+                  <Ionicons name={syncFailures > 0 ? 'alert-circle-outline' : 'checkmark-circle'} size={17} color={syncFailures > 0 ? colors.error : colors.accent} />
+                  <Text style={[styles.resultText, syncFailures > 0 && styles.resultTextError]}>{syncResult}</Text>
+                </View>
+                {syncFailureItems.length > 0 && (
+                  <View style={styles.failureList}>
+                    <View style={styles.failureHeader}>
+                      <Text style={styles.failureTitle}>失败文件</Text>
+                      <Pressable onPress={() => void handleStartSync(syncFailureItems.map((item) => item.path))} disabled={syncing} accessibilityLabel="重试全部失败文件">
+                        <Text style={styles.retryText}>重试全部</Text>
+                      </Pressable>
+                    </View>
+                    {syncFailureItems.map((failure) => (
+                      <View key={failure.path} style={styles.failureRow}>
+                        <View style={styles.failureCopy}>
+                          <Text style={styles.failurePath} numberOfLines={1}>{failure.path}</Text>
+                          <Text style={styles.failureMessage} numberOfLines={2}>{failure.message}</Text>
+                        </View>
+                        <Pressable onPress={() => void handleStartSync([failure.path])} disabled={syncing} accessibilityLabel={`重试 ${failure.path}`}>
+                          <Text style={styles.retryText}>重试</Text>
+                        </Pressable>
+                      </View>
+                    ))}
+                  </View>
+                )}
               </View>
             )}
-            <Pressable disabled={syncing} onPress={handleStartSync} style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed, syncing && styles.disabled]}>
+            <Pressable disabled={syncing} onPress={() => void handleStartSync()} style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed, syncing && styles.disabled]}>
               {syncing ? <ActivityIndicator color={colors.white} /> : <><Text style={styles.primaryButtonText}>{syncResult ? '再次同步' : '开始同步'}</Text><Ionicons name="cloud-download-outline" size={18} color={colors.white} /></>}
             </Pressable>
           </View>
@@ -432,7 +919,11 @@ export default function App() {
                     </View>
                   )}
                 </View>
-                <Ionicons name="chevron-forward" size={18} color={colors.muted} />
+                <View style={styles.folderActions}>
+                  <Pressable onPress={(event) => { event.stopPropagation(); openBrowser(folder) }} accessibilityLabel={`浏览 ${folder.name}`}><Ionicons name="search-outline" size={16} color={colors.accent} /></Pressable>
+                  <Pressable onPress={(event) => { event.stopPropagation(); setEditingFolder(folder); setEditingFolderName(folder.name) }} accessibilityLabel={`重命名 ${folder.name}`}><Ionicons name="pencil-outline" size={16} color={colors.accent} /></Pressable>
+                  <Pressable onPress={(event) => { event.stopPropagation(); void handleDeleteFolder(folder) }} disabled={deletingFolderId === folder.id} accessibilityLabel={`删除 ${folder.name}`}><Ionicons name="trash-outline" size={16} color={colors.error} /></Pressable>
+                </View>
               </Pressable>
             )
           })}
@@ -440,6 +931,14 @@ export default function App() {
         {remoteFolders.length === 0 && (
           <View style={styles.emptyInline}>
             <Text style={styles.emptyText}>服务器上还没有目录，点右上角 + 新建一个。</Text>
+          </View>
+        )}
+
+        {editingFolder && (
+          <View style={styles.addPanel}>
+            <View style={styles.panelHeader}><Text style={styles.panelTitle}>重命名「{editingFolder.name}」</Text><Pressable onPress={() => setEditingFolder(null)} accessibilityLabel="取消重命名"><Ionicons name="close" size={18} color={colors.muted} /></Pressable></View>
+            <TextInput value={editingFolderName} onChangeText={setEditingFolderName} style={styles.input} placeholder="新的目录名称" placeholderTextColor={colors.muted} />
+            <Pressable disabled={busy} onPress={() => void handleRenameFolder()} style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed, busy && styles.disabled]}><Text style={styles.primaryButtonText}>保存名称</Text><Ionicons name="checkmark" size={18} color={colors.white} /></Pressable>
           </View>
         )}
 
@@ -480,6 +979,7 @@ export default function App() {
                   {expanded && (
                     <View style={styles.filePanel}>
                       <Text style={styles.filePanelTitle}>本机文件{files ? ` · ${files.length}` : ''}</Text>
+                      {files && files.some((file) => file.exists && file.contentHash) && <Pressable onPress={() => void handleUploadDirectory(directory, files)} disabled={Boolean(uploadingFile)} style={styles.uploadAllButton}><Ionicons name="cloud-upload-outline" size={15} color={colors.accent} /><Text style={styles.retryText}>上传本地文件</Text></Pressable>}
                       {loadingFiles === directory.id && <ActivityIndicator color={colors.accent} style={styles.fileLoading} />}
                       {loadingFiles !== directory.id && files && files.length === 0 && <Text style={styles.fileEmpty}>同步索引里还没有文件。</Text>}
                       {files?.slice(0, 200).map((file) => (
@@ -490,6 +990,7 @@ export default function App() {
                             <Text style={styles.fileUri} numberOfLines={1} selectable>{file.fileUri}</Text>
                           </View>
                           <Text style={styles.fileSize}>{formatBytes(file.size)}</Text>
+                          {file.exists && file.contentHash && <Pressable onPress={() => void handleUploadFile(directory, file)} disabled={Boolean(uploadingFile)} accessibilityLabel={`上传 ${file.relativePath}`}><Ionicons name="cloud-upload-outline" size={15} color={colors.accent} /></Pressable>}
                         </View>
                       ))}
                       {files && files.length > 200 && <Text style={styles.fileEmpty}>仅显示前 200 个文件</Text>}
@@ -513,6 +1014,8 @@ export default function App() {
             ? `文件保存在「文件」App › 我的 iPhone › SyncNest\n${syncTarget ? displayPath(syncName || syncTarget.name) : '选择目录后开始下载'}`
             : '文件保存在应用专属存储的 SyncNest 目录中'}
         </Text>
+        </>
+        )}
       </ScrollView>
     </SafeAreaView>
   )
@@ -556,8 +1059,38 @@ const styles = StyleSheet.create({
   avatarText: { color: colors.white, fontSize: 16, fontWeight: '800' },
   profileLine: { alignItems: 'center', flexDirection: 'row', marginTop: 12 },
   onlineDot: { backgroundColor: '#42A67A', borderRadius: 4, height: 8, marginRight: 7, width: 8 },
+  offlineDot: { backgroundColor: colors.error },
+  checkingDot: { backgroundColor: '#C49A3A' },
   profileText: { color: colors.muted, fontSize: 13 },
   serverText: { color: colors.muted, flex: 1, fontSize: 12, marginLeft: 10, textAlign: 'right' },
+  navBar: { backgroundColor: colors.panel, borderColor: colors.line, borderRadius: 12, borderWidth: 1, flexDirection: 'row', gap: 7, marginTop: 16, padding: 5 },
+  navButton: { alignItems: 'center', borderRadius: 8, flex: 1, flexDirection: 'row', gap: 5, justifyContent: 'center', minHeight: 36 },
+  navButtonActive: { backgroundColor: colors.accent },
+  navButtonText: { color: colors.accentDark, fontSize: 12, fontWeight: '700' },
+  navButtonTextActive: { color: colors.white },
+  featurePanel: { backgroundColor: colors.panel, borderColor: colors.line, borderRadius: 16, borderWidth: 1, marginTop: 20, padding: 17 },
+  featureHeader: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' },
+  transferActive: { alignItems: 'center', backgroundColor: '#F1F7F4', borderRadius: 10, flexDirection: 'row', gap: 8, marginTop: 15, padding: 12 },
+  transferActiveText: { color: colors.accentDark, flex: 1, fontSize: 12 },
+  transferRow: { alignItems: 'center', borderBottomColor: colors.line, borderBottomWidth: 1, flexDirection: 'row', gap: 9, paddingVertical: 12 },
+  secondaryButton: { alignItems: 'center', borderColor: '#F1D7D3', borderRadius: 10, borderWidth: 1, flexDirection: 'row', gap: 7, justifyContent: 'center', marginTop: 15, minHeight: 42, paddingHorizontal: 12 },
+  secondaryButtonTextDanger: { color: colors.error, fontSize: 12, fontWeight: '800' },
+  settingsValue: { color: colors.muted, fontSize: 13, marginTop: 7 },
+  settingsMessage: { color: colors.accentDark, fontSize: 12, lineHeight: 18, marginTop: 12 },
+  settingsDivider: { backgroundColor: colors.line, height: 1, marginVertical: 22 },
+  deviceRow: { alignItems: 'center', borderBottomColor: colors.line, borderBottomWidth: 1, flexDirection: 'row', gap: 8, paddingVertical: 12 },
+  breadcrumbs: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 16 },
+  breadcrumbText: { color: colors.accentDark, fontSize: 12, fontWeight: '700' },
+  browserTools: { alignItems: 'center', flexDirection: 'row', gap: 7, marginTop: 10 },
+  browserNameInput: { flex: 1, minHeight: 42 },
+  browserFolderChoice: { alignItems: 'center', borderBottomColor: colors.line, borderBottomWidth: 1, flexDirection: 'row', gap: 10, paddingVertical: 13 },
+  smallAction: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: 9, flexDirection: 'row', gap: 4, minHeight: 42, paddingHorizontal: 10 },
+  smallActionText: { color: colors.white, fontSize: 12, fontWeight: '800' },
+  sortButton: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 9, flexDirection: 'row', gap: 4, minHeight: 42, paddingHorizontal: 10 },
+  sortButtonText: { color: colors.accentDark, fontSize: 11, fontWeight: '800' },
+  remoteEntryRow: { alignItems: 'center', borderBottomColor: colors.line, borderBottomWidth: 1, flexDirection: 'row', gap: 12, paddingVertical: 12 },
+  remoteEntryMain: { alignItems: 'center', flex: 1, flexDirection: 'row', gap: 9, minWidth: 0 },
+  inlineEdit: { alignItems: 'center', flexDirection: 'row', gap: 8, marginTop: 12 },
   summary: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 16, flexDirection: 'row', marginTop: 24, minHeight: 96, paddingHorizontal: 20 },
   summaryLabel: { color: colors.muted, fontSize: 12, fontWeight: '600' },
   summaryValue: { color: colors.ink, fontSize: 27, fontWeight: '800', marginTop: 5 },
@@ -580,7 +1113,16 @@ const styles = StyleSheet.create({
   resultBox: { alignItems: 'flex-start', backgroundColor: '#F1F7F4', borderRadius: 10, flexDirection: 'row', gap: 7, marginTop: 16, padding: 12 },
   resultText: { color: colors.accentDark, flex: 1, fontSize: 12, lineHeight: 18 },
   resultTextError: { color: colors.error },
+  failureList: { backgroundColor: '#FFF8F7', borderColor: '#F1D7D3', borderRadius: 10, borderWidth: 1, marginTop: 10, padding: 11 },
+  failureHeader: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' },
+  failureTitle: { color: colors.error, fontSize: 12, fontWeight: '800' },
+  failureRow: { alignItems: 'center', borderTopColor: '#F1D7D3', borderTopWidth: 1, flexDirection: 'row', gap: 8, marginTop: 9, paddingTop: 9 },
+  failureCopy: { flex: 1, minWidth: 0 },
+  failurePath: { color: colors.ink, fontSize: 11, fontWeight: '700' },
+  failureMessage: { color: colors.error, fontSize: 10, lineHeight: 15, marginTop: 3 },
+  retryText: { color: colors.accentDark, fontSize: 12, fontWeight: '800' },
   directoryList: { gap: 12, marginTop: 18 },
+  folderActions: { alignItems: 'center', flexDirection: 'row', gap: 10, marginLeft: 8 },
   directoryCard: { alignItems: 'center', backgroundColor: colors.panel, borderColor: colors.line, borderRadius: 15, borderWidth: 1, flexDirection: 'row', minHeight: 86, padding: 15 },
   folderIcon: { alignItems: 'center', backgroundColor: '#E9F4EF', borderRadius: 13, height: 48, justifyContent: 'center', marginRight: 13, width: 48 },
   directoryInfo: { flex: 1, minWidth: 0 },
@@ -596,6 +1138,7 @@ const styles = StyleSheet.create({
   cardInfoButton: { alignItems: 'center', flex: 1, flexDirection: 'row', minWidth: 0 },
   filePanel: { borderTopColor: colors.line, borderTopWidth: 1, marginTop: 13, paddingTop: 13 },
   filePanelTitle: { color: colors.ink, fontSize: 13, fontWeight: '800' },
+  uploadAllButton: { alignItems: 'center', alignSelf: 'flex-start', flexDirection: 'row', gap: 6, marginTop: 10 },
   fileLoading: { marginTop: 12 },
   fileEmpty: { color: colors.muted, fontSize: 12, marginTop: 10 },
   fileRow: { alignItems: 'center', flexDirection: 'row', gap: 8, marginTop: 11 },

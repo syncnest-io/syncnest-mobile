@@ -1,3 +1,4 @@
+import { Platform } from 'react-native'
 import * as FileSystem from 'expo-file-system'
 
 import type { SyncNestApi } from './api'
@@ -123,10 +124,94 @@ export type SyncRemoteFolderOptions = {
   folder: RemoteFolder
   folderName: string
   onProgress?: (progress: SyncProgress) => void
+  retryPaths?: string[]
+}
+
+const MAX_DOWNLOAD_ATTEMPTS = 3
+
+function retryDelay(attempt: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 500 * (2 ** (attempt - 1))))
+}
+
+async function downloadFileWithRetry(
+  api: SyncNestApi,
+  accessToken: string,
+  folderId: string,
+  file: RemoteEntry,
+  tempUri: string,
+  onProgress: (downloadedBytes: number, totalBytes: number, attempt: number) => void,
+): Promise<void> {
+  let lastError: unknown
+  for (let attempt = 1; attempt <= MAX_DOWNLOAD_ATTEMPTS; attempt += 1) {
+    try {
+      const { downloadUrl } = await api.prepareDownload(folderId, file.relativePath)
+      let partialBytes = 0
+      try {
+        const info = await FileSystem.getInfoAsync(tempUri, { size: true })
+        if (info.exists && typeof info.size === 'number') partialBytes = info.size
+      } catch {
+        partialBytes = 0
+      }
+
+      if (partialBytes >= file.size && file.size > 0) {
+        await FileSystem.deleteAsync(tempUri, { idempotent: true })
+        partialBytes = 0
+      }
+
+      // Android's resumable implementation accepts the existing byte count as
+      // resume data. iOS requires opaque URLSession resume data, so a failed
+      // task is restarted there while retaining the .part file for retries.
+      const resumeData = Platform.OS === 'android' && partialBytes > 0
+        ? String(partialBytes)
+        : undefined
+      if (Platform.OS !== 'android' && partialBytes > 0) {
+        await FileSystem.deleteAsync(tempUri, { idempotent: true })
+        partialBytes = 0
+      }
+
+      const resumable = FileSystem.createDownloadResumable(
+        downloadUrl,
+        tempUri,
+        { headers: { Authorization: `Bearer ${api.getAccessToken() ?? accessToken}` } },
+        (data) => onProgress(
+          data.totalBytesWritten,
+          data.totalBytesExpectedToWrite > 0 ? data.totalBytesExpectedToWrite : file.size,
+          attempt,
+        ),
+        resumeData,
+      )
+      const result = resumeData ? await resumable.resumeAsync() : await resumable.downloadAsync()
+      if (!result) throw new Error('下载任务已取消')
+      if (resumeData && result.status === 200) {
+        // Some proxies strip Range. Restart once so Android does not append a
+        // complete response to the existing partial file.
+        await FileSystem.deleteAsync(tempUri, { idempotent: true })
+        if (attempt < MAX_DOWNLOAD_ATTEMPTS) continue
+      }
+      if (result.status < 200 || result.status >= 300) {
+        // Non-success responses may have written an error body into .part.
+        await FileSystem.deleteAsync(tempUri, { idempotent: true })
+        if (result.status === 401) await api.refreshSession()
+        throw new Error(`HTTP ${result.status}`)
+      }
+      const info = await FileSystem.getInfoAsync(tempUri, { size: true })
+      if (file.size > 0 && (!info.exists || info.size !== file.size)) {
+        throw new Error('下载文件大小与服务器记录不一致')
+      }
+      onProgress(file.size, file.size, attempt)
+      return
+    } catch (error) {
+      lastError = error
+      if (error instanceof Error && error.message === '登录已过期，请重新登录') throw error
+      if (attempt < MAX_DOWNLOAD_ATTEMPTS) await retryDelay(attempt)
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('下载失败')
 }
 
 export async function syncRemoteFolder(options: SyncRemoteFolderOptions): Promise<SyncResult> {
-  const { api, accessToken, folder, folderName, onProgress } = options
+  const { api, accessToken, folder, folderName, onProgress, retryPaths } = options
+  const retrySet = retryPaths && retryPaths.length > 0 ? new Set(retryPaths) : null
   const name = sanitizeName(folderName)
   const localRoot = localFolderUri(name)
 
@@ -165,6 +250,7 @@ export async function syncRemoteFolder(options: SyncRemoteFolderOptions): Promis
       downloadedFiles,
       skippedFiles,
       currentPath: file.relativePath,
+      attempt: 1,
     })
 
     let relativePath: string
@@ -181,6 +267,16 @@ export async function syncRemoteFolder(options: SyncRemoteFolderOptions): Promis
 
     const targetUri = `${localRoot}/${relativePath}`
     const prior = previous.entries[relativePath]
+    if (retrySet && !retrySet.has(relativePath)) {
+      if (prior) {
+        nextEntries[relativePath] = prior
+      } else {
+        failures.push({ path: relativePath, message: '等待重试' })
+      }
+      skippedFiles += 1
+      completedFiles += 1
+      continue
+    }
     const unchanged =
       !!prior &&
       prior.revision === file.revision &&
@@ -190,6 +286,7 @@ export async function syncRemoteFolder(options: SyncRemoteFolderOptions): Promis
     if (unchanged && (await pathExists(targetUri))) {
       nextEntries[relativePath] = {
         entryId: file.id,
+        parentId: file.parentId,
         revision: file.revision,
         size: file.size,
         contentHash: file.contentHash,
@@ -202,28 +299,41 @@ export async function syncRemoteFolder(options: SyncRemoteFolderOptions): Promis
     const tempUri = `${targetUri}.part`
     try {
       await ensureDir(parentUri(targetUri))
-      const { downloadUrl } = await api.prepareDownload(folder.id, relativePath)
-      const result = await FileSystem.downloadAsync(downloadUrl, tempUri, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      })
-      if (result.status < 200 || result.status >= 300) {
-        throw new Error(`HTTP ${result.status}`)
-      }
+      await downloadFileWithRetry(
+        api,
+        accessToken,
+        folder.id,
+        file,
+        tempUri,
+        (downloadedBytes, totalBytesForFile, attempt) => onProgress?.({
+          phase: 'downloading',
+          totalFiles,
+          completedFiles,
+          downloadedFiles,
+          skippedFiles,
+          currentPath: file.relativePath,
+          currentFileBytesDownloaded: downloadedBytes,
+          currentFileBytesTotal: totalBytesForFile,
+          attempt,
+        }),
+      )
       await FileSystem.deleteAsync(targetUri, { idempotent: true })
       await FileSystem.moveAsync({ from: tempUri, to: targetUri })
       nextEntries[relativePath] = {
         entryId: file.id,
+        parentId: file.parentId,
         revision: file.revision,
         size: file.size,
         contentHash: file.contentHash,
       }
       downloadedFiles += 1
     } catch (error) {
+      if (error instanceof Error && error.message === '登录已过期，请重新登录') throw error
       failures.push({
         path: relativePath,
         message: error instanceof Error ? error.message : '下载失败',
       })
-      await FileSystem.deleteAsync(tempUri, { idempotent: true }).catch(() => undefined)
+      // Keep the partial file so the next sync can resume it on Android.
       if (prior) nextEntries[relativePath] = prior
     } finally {
       completedFiles += 1
@@ -308,7 +418,16 @@ export async function listSyncedFiles(folderId: string, folderName: string): Pro
     } catch {
       exists = false
     }
-    files.push({ relativePath, fileUri, size, exists })
+    files.push({
+      relativePath,
+      fileUri,
+      size,
+      exists,
+      entryId: entry.entryId,
+      parentId: entry.parentId,
+      revision: entry.revision,
+      contentHash: entry.contentHash,
+    })
   }
 
   return files

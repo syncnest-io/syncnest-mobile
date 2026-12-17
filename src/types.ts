@@ -23,11 +23,13 @@ export type RemoteEntryKind = 'file' | 'directory'
 
 export type RemoteEntry = {
   id: string
+  parentId?: string
   name: string
   relativePath: string
   kind: RemoteEntryKind
   size: number
   revision: string
+  mediaType?: string
   contentHash?: string
   modifiedAt?: string
 }
@@ -46,6 +48,7 @@ export type LinkedDirectory = {
 
 export type SyncIndexEntry = {
   entryId: string
+  parentId?: string
   revision: string
   size: number
   contentHash?: string
@@ -67,6 +70,9 @@ export type SyncProgress = {
   downloadedFiles: number
   skippedFiles: number
   currentPath?: string
+  currentFileBytesDownloaded?: number
+  currentFileBytesTotal?: number
+  attempt?: number
 }
 
 export type SyncFailure = {
@@ -79,6 +85,33 @@ export type SyncedFile = {
   fileUri: string
   size: number
   exists: boolean
+  entryId?: string
+  parentId?: string
+  revision?: string
+  contentHash?: string
+}
+
+export type TransferRecord = {
+  id: string
+  direction: 'upload' | 'download'
+  name: string
+  path: string
+  size: number
+  state: 'success' | 'error'
+  detail: string
+  startedAt: string
+  finishedAt: string
+}
+
+export type DeviceSession = {
+  id: string
+  deviceName: string
+  platform: string
+  appVersion: string
+  createdAt: string
+  lastSeenAt: string
+  expiresAt: string
+  current: boolean
 }
 
 export type SyncResult = {

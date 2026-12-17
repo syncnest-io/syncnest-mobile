@@ -23,6 +23,12 @@ npm run start
 - 本地同步索引保存在应用文档目录的 `.syncnest/index/<folderId>.json`，关联记录保存在 SecureStore
 - 已同步目录卡片可展开查看本机文件列表、每个文件的完整 `file://` 路径、目录位置与索引位置，方便调试
 - 可通过 `DesktopService/AddFolder` 在服务器上新建空目录
+- 受保护请求遇到 access token 过期时，会用 refresh token 刷新并自动重试，并把刷新后的令牌继续保存在 SecureStore
+- 登录后会定时探测服务器状态，应用回到前台时立即检查，并显示版本与延迟
+- 单个文件下载最多自动重试 3 次，失败项支持单独重试或批量重试；未完成下载保留 `.part` 文件，Android 会按已有字节数使用 HTTP Range 继续下载
+- 支持远端目录浏览、搜索、排序、新建子目录、重命名和删除，也支持远端目录重命名与删除确认
+- 已同步文件可上传回服务器，传输记录会持久化保存；上传失败会自动终止服务端上传会话。上传使用同步索引中的 SHA-256 基线，已被本机修改的文件会被服务器校验拒绝
+- 设置页支持修改密码、查看设备会话、退出单个设备或其他设备
 - iOS 已开启 `UIFileSharingEnabled` 与 `LSSupportsOpeningDocumentsInPlace`，同步文件可在「文件」App 的 SyncNest 文件夹中查看
 
-后续可扩展：后台自动同步、`ListEntryChanges` 游标增量、上传（手机 → 服务器）以及 Android 公共目录（SAF）写入。
+后续可扩展：后台自动同步、`ListEntryChanges` 游标增量以及 Android 公共目录（SAF）写入。
