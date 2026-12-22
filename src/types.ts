@@ -58,10 +58,22 @@ export type SyncIndex = {
   folderId: string
   folderName: string
   lastSyncedAt?: string
+  changeCursor?: number
   entries: Record<string, SyncIndexEntry>
 }
 
-export type SyncPhase = 'scanning' | 'downloading' | 'done'
+export type EntryChange = {
+  sequence: number
+  entryId: string
+  relativePath: string
+  kind: 'created' | 'updated' | 'moved' | 'deleted' | string
+  entryKind: RemoteEntryKind
+  revision: string
+  changedAt?: string
+  previousRelativePath?: string
+}
+
+export type SyncPhase = 'scanning' | 'incremental' | 'downloading' | 'done'
 
 export type SyncProgress = {
   phase: SyncPhase
@@ -101,6 +113,13 @@ export type TransferRecord = {
   detail: string
   startedAt: string
   finishedAt: string
+}
+
+export type BackgroundSyncSettings = {
+  enabled: boolean
+  intervalMinutes: number
+  wifiOnly: boolean
+  chargingOnly: boolean
 }
 
 export type DeviceSession = {

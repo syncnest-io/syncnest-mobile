@@ -1,4 +1,4 @@
-import type { DeviceSession, RemoteEntry, RemoteFolder, Session, User } from './types'
+import type { DeviceSession, EntryChange, RemoteEntry, RemoteFolder, Session, User } from './types'
 import * as FileSystem from 'expo-file-system'
 import { Platform } from 'react-native'
 
@@ -15,7 +15,7 @@ export type SessionTokens = Pick<Session, 'accessToken' | 'refreshToken'>
 type JsonRecord = Record<string, unknown>
 const API_REQUEST_TIMEOUT_MS = 15_000
 
-class ApiRequestError extends Error {
+export class ApiRequestError extends Error {
   readonly status: number
 
   constructor(message: string, status: number) {
@@ -23,6 +23,10 @@ class ApiRequestError extends Error {
     this.name = 'ApiRequestError'
     this.status = status
   }
+}
+
+export function isUnsupportedApiError(error: unknown): boolean {
+  return error instanceof ApiRequestError && (error.status === 404 || error.status === 501)
 }
 
 function normalizeBaseUrl(baseUrl: string): string {
@@ -237,6 +241,49 @@ export class SyncNestApi {
     return Array.isArray(response.entries)
       ? response.entries.map((entry) => asEntry(entry, relativePath))
       : []
+  }
+
+  async getEntryChangeCursor(folderId: string): Promise<number> {
+    const response = await this.call<JsonRecord>(
+      'syncnest.desktop.v1.DesktopService/GetEntryChangeCursor',
+      { folderId },
+    )
+    return Number(response.sequence ?? 0)
+  }
+
+  async listEntryChanges(folderId: string, afterSequence: number, pageSize = 200): Promise<{
+    changes: EntryChange[]
+    nextSequence: number
+    hasMore: boolean
+  }> {
+    const response = await this.call<JsonRecord>(
+      'syncnest.desktop.v1.DesktopService/ListEntryChanges',
+      { folderId, afterSequence, pageSize },
+    )
+    const changes = Array.isArray(response.changes)
+      ? response.changes.map((value) => {
+          const change = (value ?? {}) as JsonRecord
+          return {
+            sequence: Number(change.sequence ?? 0),
+            entryId: String(change.entryId ?? change.entry_id ?? ''),
+            relativePath: String(change.relativePath ?? change.relative_path ?? ''),
+            kind: String(change.kind ?? ''),
+            entryKind: change.entryKind === 'directory' || change.entry_kind === 'directory' ? 'directory' : 'file',
+            revision: String(change.revision ?? '0'),
+            changedAt: typeof change.changedAt === 'string' ? change.changedAt : undefined,
+            previousRelativePath: typeof change.previousRelativePath === 'string'
+              ? change.previousRelativePath
+              : typeof change.previous_relative_path === 'string'
+                ? change.previous_relative_path
+                : undefined,
+          } satisfies EntryChange
+        })
+      : []
+    return {
+      changes,
+      nextSequence: Number(response.nextSequence ?? response.next_sequence ?? afterSequence),
+      hasMore: response.hasMore === true || response.has_more === true,
+    }
   }
 
   async prepareDownload(

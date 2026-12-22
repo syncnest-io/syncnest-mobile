@@ -1,8 +1,10 @@
 import { Platform } from 'react-native'
 import * as FileSystem from 'expo-file-system'
 
+import { isUnsupportedApiError } from './api'
 import type { SyncNestApi } from './api'
 import type {
+  EntryChange,
   RemoteEntry,
   RemoteFolder,
   SyncedFile,
@@ -89,6 +91,9 @@ async function loadIndex(folderId: string): Promise<SyncIndex> {
         folderId,
         folderName: typeof parsed.folderName === 'string' ? parsed.folderName : '',
         lastSyncedAt: typeof parsed.lastSyncedAt === 'string' ? parsed.lastSyncedAt : undefined,
+        changeCursor: typeof parsed.changeCursor === 'number' && Number.isFinite(parsed.changeCursor)
+          ? parsed.changeCursor
+          : undefined,
         entries: parsed.entries as Record<string, SyncIndexEntry>,
       }
     }
@@ -140,11 +145,12 @@ async function downloadFileWithRetry(
   file: RemoteEntry,
   tempUri: string,
   onProgress: (downloadedBytes: number, totalBytes: number, attempt: number) => void,
+  preparedDownloadUrl?: string,
 ): Promise<void> {
   let lastError: unknown
   for (let attempt = 1; attempt <= MAX_DOWNLOAD_ATTEMPTS; attempt += 1) {
     try {
-      const { downloadUrl } = await api.prepareDownload(folderId, file.relativePath)
+      const downloadUrl = preparedDownloadUrl ?? (await api.prepareDownload(folderId, file.relativePath)).downloadUrl
       let partialBytes = 0
       try {
         const info = await FileSystem.getInfoAsync(tempUri, { size: true })
@@ -209,7 +215,208 @@ async function downloadFileWithRetry(
   throw lastError instanceof Error ? lastError : new Error('下载失败')
 }
 
-export async function syncRemoteFolder(options: SyncRemoteFolderOptions): Promise<SyncResult> {
+class IncrementalSyncNeedsBaselineError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'IncrementalSyncNeedsBaselineError'
+  }
+}
+
+function indexPathMatches(relativePath: string, prefix: string): boolean {
+  return relativePath === prefix || relativePath.startsWith(`${prefix}/`)
+}
+
+function sumIndexBytes(entries: Record<string, SyncIndexEntry>): number {
+  return Object.values(entries).reduce((total, entry) => total + (entry.size > 0 ? entry.size : 0), 0)
+}
+
+function moveIndexEntries(
+  entries: Record<string, SyncIndexEntry>,
+  previousPath: string,
+  nextPath: string,
+): number {
+  const affected = Object.entries(entries)
+    .filter(([relativePath]) => indexPathMatches(relativePath, previousPath))
+    .map(([relativePath, entry]) => ({
+      relativePath,
+      nextPath: `${nextPath}${relativePath.slice(previousPath.length)}`,
+      entry,
+    }))
+  for (const item of affected) delete entries[item.relativePath]
+  for (const item of affected) entries[item.nextPath] = item.entry
+  return affected.length
+}
+
+function removeIndexEntries(entries: Record<string, SyncIndexEntry>, relativePath: string): number {
+  const affected = Object.keys(entries).filter((path) => indexPathMatches(path, relativePath))
+  for (const path of affected) delete entries[path]
+  return affected.length
+}
+
+async function syncIncrementalFolder(
+  options: SyncRemoteFolderOptions,
+  previous: SyncIndex,
+): Promise<SyncResult> {
+  const { api, accessToken, folder, folderName, onProgress } = options
+  if (previous.changeCursor === undefined) {
+    throw new IncrementalSyncNeedsBaselineError('缺少增量同步游标')
+  }
+  const name = sanitizeName(folderName)
+  const localRoot = localFolderUri(name)
+  const changes: EntryChange[] = []
+  let cursor = previous.changeCursor
+  let pages = 0
+
+  while (true) {
+    pages += 1
+    if (pages > 10_000) throw new IncrementalSyncNeedsBaselineError('服务器返回了过多变更页')
+    const page = await api.listEntryChanges(folder.id, cursor, 200)
+    if (page.nextSequence < cursor || (page.hasMore && page.nextSequence === cursor)) {
+      throw new IncrementalSyncNeedsBaselineError('服务器返回了无效的变更游标')
+    }
+    changes.push(...page.changes)
+    cursor = page.nextSequence
+    if (!page.hasMore) break
+  }
+
+  for (const change of changes) {
+    if (!change.relativePath || (change.kind === 'moved' && !change.previousRelativePath)) {
+      throw new IncrementalSyncNeedsBaselineError('服务器返回了不完整的变更记录')
+    }
+    if (!['created', 'updated', 'moved', 'deleted'].includes(change.kind)) {
+      throw new IncrementalSyncNeedsBaselineError(`不支持的远端变更类型：${change.kind}`)
+    }
+  }
+
+  const nextEntries: Record<string, SyncIndexEntry> = { ...previous.entries }
+  const failures: SyncFailure[] = []
+  let completedFiles = 0
+  let downloadedFiles = 0
+  let deletedFiles = 0
+  const totalFiles = changes.length
+  onProgress?.({ phase: 'incremental', totalFiles, completedFiles: 0, downloadedFiles: 0, skippedFiles: 0 })
+
+  for (const change of changes) {
+    const displayChangePath = change.relativePath
+    onProgress?.({
+      phase: 'downloading',
+      totalFiles,
+      completedFiles,
+      downloadedFiles,
+      skippedFiles: 0,
+      currentPath: displayChangePath,
+      attempt: 1,
+    })
+    try {
+      const relativePath = safeRelativePath(change.relativePath)
+      if (change.kind === 'deleted') {
+        const targetUri = `${localRoot}/${relativePath}`
+        await FileSystem.deleteAsync(targetUri, { idempotent: true })
+        await FileSystem.deleteAsync(`${targetUri}.part`, { idempotent: true })
+        deletedFiles += Math.max(removeIndexEntries(nextEntries, relativePath), 1)
+      } else if (change.kind === 'moved') {
+        const previousPath = safeRelativePath(change.previousRelativePath ?? '')
+        if (indexPathMatches(relativePath, previousPath)) {
+          throw new Error('服务器返回了循环移动路径')
+        }
+        const previousUri = `${localRoot}/${previousPath}`
+        const targetUri = `${localRoot}/${relativePath}`
+        await ensureDir(parentUri(targetUri))
+        if (await pathExists(previousUri)) {
+          await FileSystem.deleteAsync(targetUri, { idempotent: true })
+          await FileSystem.moveAsync({ from: previousUri, to: targetUri })
+        }
+        const movedEntries = Object.entries(nextEntries)
+          .filter(([entryPath]) => indexPathMatches(entryPath, previousPath))
+        moveIndexEntries(nextEntries, previousPath, relativePath)
+        if (change.entryKind === 'file' && movedEntries.length > 0) {
+          const prepared = await api.prepareDownload(folder.id, relativePath)
+          const movedEntry = nextEntries[relativePath]
+          if (movedEntry) {
+            nextEntries[relativePath] = {
+              entryId: prepared.entry.id,
+              parentId: prepared.entry.parentId,
+              revision: prepared.entry.revision,
+              size: prepared.entry.size,
+              contentHash: prepared.entry.contentHash,
+            }
+          }
+        }
+      } else if (change.entryKind === 'directory') {
+        await ensureDir(`${localRoot}/${relativePath}`)
+      } else {
+        const prepared = await api.prepareDownload(folder.id, relativePath)
+        const file = prepared.entry
+        if (file.kind !== 'file') throw new Error('服务器返回的变更类型与文件内容不一致')
+        const targetUri = `${localRoot}/${relativePath}`
+        const tempUri = `${targetUri}.part`
+        await ensureDir(parentUri(targetUri))
+        await downloadFileWithRetry(
+          api,
+          accessToken,
+          folder.id,
+          file,
+          tempUri,
+          (downloadedBytes, totalBytesForFile, attempt) => onProgress?.({
+            phase: 'downloading',
+            totalFiles,
+            completedFiles,
+            downloadedFiles,
+            skippedFiles: 0,
+            currentPath: displayChangePath,
+            currentFileBytesDownloaded: downloadedBytes,
+            currentFileBytesTotal: totalBytesForFile,
+            attempt,
+          }),
+          prepared.downloadUrl,
+        )
+        await FileSystem.deleteAsync(targetUri, { idempotent: true })
+        await FileSystem.moveAsync({ from: tempUri, to: targetUri })
+        nextEntries[relativePath] = {
+          entryId: file.id,
+          parentId: file.parentId,
+          revision: file.revision,
+          size: file.size,
+          contentHash: file.contentHash,
+        }
+        downloadedFiles += 1
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message === '登录已过期，请重新登录') throw error
+      failures.push({ path: displayChangePath, message: error instanceof Error ? error.message : '增量同步失败' })
+    } finally {
+      completedFiles += 1
+      onProgress?.({
+        phase: 'downloading',
+        totalFiles,
+        completedFiles,
+        downloadedFiles,
+        skippedFiles: 0,
+        currentPath: displayChangePath,
+      })
+    }
+  }
+
+  const index: SyncIndex = {
+    folderId: folder.id,
+    folderName: name,
+    lastSyncedAt: new Date().toISOString(),
+    changeCursor: failures.length > 0 ? previous.changeCursor : cursor,
+    entries: nextEntries,
+  }
+  await FileSystem.writeAsStringAsync(indexUri(folder.id), JSON.stringify(index))
+  onProgress?.({ phase: 'done', totalFiles, completedFiles, downloadedFiles, skippedFiles: 0 })
+  return {
+    index,
+    downloadedFiles,
+    skippedFiles: 0,
+    deletedFiles,
+    totalBytes: sumIndexBytes(nextEntries),
+    failures,
+  }
+}
+
+async function syncFullRemoteFolder(options: SyncRemoteFolderOptions, previous: SyncIndex): Promise<SyncResult> {
   const { api, accessToken, folder, folderName, onProgress, retryPaths } = options
   const retrySet = retryPaths && retryPaths.length > 0 ? new Set(retryPaths) : null
   const name = sanitizeName(folderName)
@@ -219,7 +426,6 @@ export async function syncRemoteFolder(options: SyncRemoteFolderOptions): Promis
   await ensureDir(localRoot)
   await ensureDir(`${documentsDirectory()}${STATE_DIR_NAME}/index`)
 
-  const previous = await loadIndex(folder.id)
   const files: RemoteEntry[] = []
 
   onProgress?.({ phase: 'scanning', totalFiles: 0, completedFiles: 0, downloadedFiles: 0, skippedFiles: 0 })
@@ -378,7 +584,17 @@ export async function syncRemoteFolder(options: SyncRemoteFolderOptions): Promis
     folderId: folder.id,
     folderName: name,
     lastSyncedAt: new Date().toISOString(),
+    changeCursor: undefined,
     entries: nextEntries,
+  }
+  if (failures.length === 0) {
+    try {
+      index.changeCursor = await api.getEntryChangeCursor(folder.id)
+    } catch (error) {
+      if (!isUnsupportedApiError(error)) throw error
+    }
+  } else {
+    index.changeCursor = previous.changeCursor
   }
   await FileSystem.writeAsStringAsync(indexUri(folder.id), JSON.stringify(index))
 
@@ -391,6 +607,23 @@ export async function syncRemoteFolder(options: SyncRemoteFolderOptions): Promis
   })
 
   return { index, downloadedFiles, skippedFiles, deletedFiles, totalBytes, failures }
+}
+
+export async function syncRemoteFolder(options: SyncRemoteFolderOptions): Promise<SyncResult> {
+  const name = sanitizeName(options.folderName)
+  await ensureDir(syncRootUri())
+  await ensureDir(localFolderUri(name))
+  await ensureDir(`${documentsDirectory()}${STATE_DIR_NAME}/index`)
+  const folderIndex = await loadIndex(options.folder.id)
+  const shouldTryIncremental = folderIndex.changeCursor !== undefined && (!options.retryPaths || options.retryPaths.length === 0)
+  if (shouldTryIncremental) {
+    try {
+      return await syncIncrementalFolder(options, folderIndex)
+    } catch (error) {
+      if (!isUnsupportedApiError(error) && !(error instanceof IncrementalSyncNeedsBaselineError)) throw error
+    }
+  }
+  return syncFullRemoteFolder(options, folderIndex)
 }
 
 function safeRelativeOrNull(relativePath: string): string {

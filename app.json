@@ -21,14 +21,17 @@
       "package": "io.syncnest.mobile",
       "permissions": [
         "READ_MEDIA_IMAGES",
-        "READ_MEDIA_VIDEO"
+        "READ_MEDIA_VIDEO",
+        "POST_NOTIFICATIONS"
       ]
     },
     "plugins": [
       "expo-secure-store",
       "expo-file-system",
       "expo-asset",
-      "expo-font"
+      "expo-font",
+      "expo-background-fetch",
+      "expo-notifications"
     ]
   }
 }

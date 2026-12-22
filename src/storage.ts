@@ -1,10 +1,18 @@
 import * as SecureStore from 'expo-secure-store'
 
-import type { LinkedDirectory, Session, TransferRecord } from './types'
+import type { BackgroundSyncSettings, LinkedDirectory, Session, TransferRecord } from './types'
 
 const SESSION_KEY = 'syncnest.session.v1'
 const DIRECTORIES_KEY = 'syncnest.directories.v1'
 const TRANSFER_HISTORY_KEY = 'syncnest.transfer-history.v1'
+const BACKGROUND_SYNC_SETTINGS_KEY = 'syncnest.background-sync.v1'
+
+export const DEFAULT_BACKGROUND_SYNC_SETTINGS: BackgroundSyncSettings = {
+  enabled: false,
+  intervalMinutes: 60,
+  wifiOnly: true,
+  chargingOnly: false,
+}
 
 export async function loadSession(): Promise<Session | null> {
   const value = await SecureStore.getItemAsync(SESSION_KEY)
@@ -53,4 +61,26 @@ export async function loadTransferHistory(): Promise<TransferRecord[]> {
 
 export async function saveTransferHistory(records: TransferRecord[]): Promise<void> {
   await SecureStore.setItemAsync(TRANSFER_HISTORY_KEY, JSON.stringify(records.slice(0, 100)))
+}
+
+export async function loadBackgroundSyncSettings(): Promise<BackgroundSyncSettings> {
+  const value = await SecureStore.getItemAsync(BACKGROUND_SYNC_SETTINGS_KEY)
+  if (!value) return { ...DEFAULT_BACKGROUND_SYNC_SETTINGS }
+  try {
+    const parsed = JSON.parse(value) as Partial<BackgroundSyncSettings>
+    return {
+      enabled: parsed.enabled === true,
+      intervalMinutes: [15, 30, 60, 180, 360].includes(Number(parsed.intervalMinutes))
+        ? Number(parsed.intervalMinutes)
+        : DEFAULT_BACKGROUND_SYNC_SETTINGS.intervalMinutes,
+      wifiOnly: parsed.wifiOnly !== false,
+      chargingOnly: parsed.chargingOnly === true,
+    }
+  } catch {
+    return { ...DEFAULT_BACKGROUND_SYNC_SETTINGS }
+  }
+}
+
+export async function saveBackgroundSyncSettings(settings: BackgroundSyncSettings): Promise<void> {
+  await SecureStore.setItemAsync(BACKGROUND_SYNC_SETTINGS_KEY, JSON.stringify(settings))
 }

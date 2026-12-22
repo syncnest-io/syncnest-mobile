@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   AppState,
@@ -10,6 +10,7 @@ import {
   ScrollView,
   StatusBar,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -17,9 +18,20 @@ import {
 import { Ionicons } from '@expo/vector-icons'
 
 import { SyncNestApi } from './src/api'
-import { clearSession, loadDirectories, loadSession, loadTransferHistory, saveDirectories, saveSession, saveTransferHistory } from './src/storage'
+import {
+  clearSession,
+  DEFAULT_BACKGROUND_SYNC_SETTINGS,
+  loadBackgroundSyncSettings,
+  loadDirectories,
+  loadSession,
+  loadTransferHistory,
+  saveDirectories,
+  saveSession,
+  saveTransferHistory,
+} from './src/storage'
+import { configureBackgroundSync, requestSyncNotificationPermission, runForegroundCatchUp, unregisterBackgroundSyncTask } from './src/backgroundSync'
 import { displayPath, listSyncedFiles, localFolderUri, sanitizeName, syncIndexUri, syncRemoteFolder } from './src/sync'
-import type { DeviceSession, LinkedDirectory, RemoteEntry, RemoteFolder, Session, SyncedFile, SyncFailure, SyncProgress, TransferRecord } from './src/types'
+import type { BackgroundSyncSettings, DeviceSession, LinkedDirectory, RemoteEntry, RemoteFolder, Session, SyncedFile, SyncFailure, SyncProgress, TransferRecord } from './src/types'
 
 const DEFAULT_SERVER = 'http://127.0.0.1:8081'
 
@@ -87,6 +99,11 @@ function progressPercent(progress: SyncProgress | null): number {
 
 function progressLabel(progress: SyncProgress | null): string {
   if (!progress) return '准备同步…'
+  if (progress.phase === 'incremental') {
+    return progress.totalFiles > 0
+      ? `正在读取服务器变更… 已发现 ${progress.totalFiles} 条记录`
+      : '正在读取服务器变更…'
+  }
   if (progress.phase === 'scanning') {
     return progress.totalFiles > 0
       ? `正在扫描服务器目录… 已发现 ${progress.totalFiles} 个文件`
@@ -150,6 +167,10 @@ export default function App() {
   const [settingsMessage, setSettingsMessage] = useState('')
   const [currentPassword, setCurrentPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
+  const [backgroundSyncSettings, setBackgroundSyncSettings] = useState<BackgroundSyncSettings>(DEFAULT_BACKGROUND_SYNC_SETTINGS)
+  const [backgroundSyncMessage, setBackgroundSyncMessage] = useState('')
+  const foregroundSyncRunning = useRef(false)
+  const lastForegroundSyncAt = useRef(0)
 
   const handleSessionRefreshed = useCallback(async (tokens: { accessToken: string; refreshToken: string }) => {
     setSession((current) => {
@@ -191,10 +212,11 @@ export default function App() {
 
   useEffect(() => {
     let mounted = true
-    Promise.all([loadSession(), loadDirectories()])
-      .then(async ([storedSession, storedDirectories]) => {
+    Promise.all([loadSession(), loadDirectories(), loadBackgroundSyncSettings()])
+      .then(async ([storedSession, storedDirectories, storedBackgroundSettings]) => {
         if (!mounted) return
         setDirectories(storedDirectories)
+        setBackgroundSyncSettings(storedBackgroundSettings)
         if (!storedSession) return
         if (storedSession.serverUrl) setServerUrl(storedSession.serverUrl)
         setSession(storedSession)
@@ -230,6 +252,13 @@ export default function App() {
     loadTransferHistory().then(setTransferHistory).catch(() => undefined)
   }, [session, refreshFolders])
 
+  useEffect(() => {
+    if (!session) return
+    configureBackgroundSync(backgroundSyncSettings).catch((error) => {
+      setBackgroundSyncMessage(friendlyError(error))
+    })
+  }, [backgroundSyncSettings, session])
+
   const checkServer = useCallback(async () => {
     if (!session) {
       setServerState('checking')
@@ -255,13 +284,27 @@ export default function App() {
     void checkServer()
     const interval = setInterval(() => void checkServer(), 30_000)
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active') void checkServer()
+      if (state !== 'active') return
+      void checkServer()
+      if (syncing || foregroundSyncRunning.current || Date.now() - lastForegroundSyncAt.current < 5 * 60_000) return
+      foregroundSyncRunning.current = true
+      lastForegroundSyncAt.current = Date.now()
+      void runForegroundCatchUp(backgroundSyncSettings)
+        .then(async (summary) => {
+          if (!summary || summary.directories === 0) return
+          setDirectories(await loadDirectories())
+          setMessage(summary.failed > 0
+            ? `已补同步，${summary.failed} 个目录失败`
+            : `已补同步 ${summary.completed} 个目录`)
+        })
+        .catch((error) => setMessage(`自动同步失败：${friendlyError(error)}`))
+        .finally(() => { foregroundSyncRunning.current = false })
     })
     return () => {
       clearInterval(interval)
       subscription.remove()
     }
-  }, [checkServer, session])
+  }, [backgroundSyncSettings, checkServer, session, syncing])
 
   async function handleLogin() {
     if (!serverUrl.trim() || !username.trim() || !password) {
@@ -284,6 +327,7 @@ export default function App() {
 
   async function handleLogout() {
     await api.logout().catch(() => undefined)
+    await unregisterBackgroundSyncTask().catch(() => undefined)
     await clearSession()
     setSession(null)
     setRemoteFolders([])
@@ -578,6 +622,16 @@ export default function App() {
     }
   }
 
+  async function handleBackgroundSyncSettingsChange(patch: Partial<BackgroundSyncSettings>) {
+    const next = { ...backgroundSyncSettings, ...patch }
+    setBackgroundSyncMessage('')
+    if (next.enabled && !backgroundSyncSettings.enabled) {
+      const granted = await requestSyncNotificationPermission()
+      if (!granted) setBackgroundSyncMessage('通知权限未开启，同步仍会执行，但不会显示完成通知')
+    }
+    setBackgroundSyncSettings(next)
+  }
+
   function handleOpenSync(folder: RemoteFolder) {
     if (syncing) return
     const existing = directories.find((directory) => directory.remoteId === folder.id)
@@ -801,6 +855,14 @@ export default function App() {
               <View key={device.id} style={styles.deviceRow}><View style={styles.failureCopy}><Text style={styles.fileName}>{device.deviceName || device.platform}{device.current ? ' · 当前设备' : ''}</Text><Text style={styles.fileUri}>{device.platform} · {formatDate(device.lastSeenAt)}</Text></View>{!device.current && <Pressable onPress={() => void handleRevokeSession(device.id)} accessibilityLabel={`退出 ${device.deviceName}`}><Text style={styles.retryText}>退出</Text></Pressable>}</View>
             ))}
             {deviceSessions.some((device) => !device.current) && <Pressable onPress={() => void handleRevokeOtherSessions()} style={styles.secondaryButton}><Ionicons name="log-out-outline" size={16} color={colors.error} /><Text style={styles.secondaryButtonTextDanger}>退出其他设备</Text></Pressable>}
+            <View style={styles.settingsDivider} />
+            <Text style={styles.panelTitle}>后台同步</Text>
+            <View style={styles.settingRow}><View style={styles.failureCopy}><Text style={styles.fileName}>定时同步</Text><Text style={styles.fileUri}>应用关闭后按计划检查已关联目录</Text></View><Switch value={backgroundSyncSettings.enabled} onValueChange={(value) => void handleBackgroundSyncSettingsChange({ enabled: value })} trackColor={{ false: colors.line, true: '#A9D8C4' }} thumbColor={backgroundSyncSettings.enabled ? colors.accent : '#FFFFFF'} /></View>
+            <Text style={styles.label}>检查间隔</Text>
+            <View style={styles.intervalChoices}>{[15, 30, 60, 180, 360].map((minutes) => <Pressable key={minutes} onPress={() => void handleBackgroundSyncSettingsChange({ intervalMinutes: minutes })} style={[styles.intervalChoice, backgroundSyncSettings.intervalMinutes === minutes && styles.intervalChoiceActive]}><Text style={[styles.intervalChoiceText, backgroundSyncSettings.intervalMinutes === minutes && styles.intervalChoiceTextActive]}>{minutes >= 60 ? `${minutes / 60} 小时` : `${minutes} 分钟`}</Text></Pressable>)}</View>
+            <View style={styles.settingRow}><View style={styles.failureCopy}><Text style={styles.fileName}>仅 Wi-Fi</Text><Text style={styles.fileUri}>移动网络下跳过自动同步</Text></View><Switch value={backgroundSyncSettings.wifiOnly} onValueChange={(value) => void handleBackgroundSyncSettingsChange({ wifiOnly: value })} trackColor={{ false: colors.line, true: '#A9D8C4' }} thumbColor={backgroundSyncSettings.wifiOnly ? colors.accent : '#FFFFFF'} /></View>
+            <View style={styles.settingRow}><View style={styles.failureCopy}><Text style={styles.fileName}>仅充电</Text><Text style={styles.fileUri}>未接入电源时跳过自动同步</Text></View><Switch value={backgroundSyncSettings.chargingOnly} onValueChange={(value) => void handleBackgroundSyncSettingsChange({ chargingOnly: value })} trackColor={{ false: colors.line, true: '#A9D8C4' }} thumbColor={backgroundSyncSettings.chargingOnly ? colors.accent : '#FFFFFF'} /></View>
+            {!!backgroundSyncMessage && <Text style={styles.errorText}>{backgroundSyncMessage}</Text>}
           </View>
         ) : appMode === 'browser' ? (
           <View style={styles.featurePanel}>
@@ -1078,6 +1140,12 @@ const styles = StyleSheet.create({
   settingsValue: { color: colors.muted, fontSize: 13, marginTop: 7 },
   settingsMessage: { color: colors.accentDark, fontSize: 12, lineHeight: 18, marginTop: 12 },
   settingsDivider: { backgroundColor: colors.line, height: 1, marginVertical: 22 },
+  settingRow: { alignItems: 'center', borderBottomColor: colors.line, borderBottomWidth: 1, flexDirection: 'row', gap: 10, paddingVertical: 12 },
+  intervalChoices: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
+  intervalChoice: { backgroundColor: '#F6F8F7', borderColor: colors.line, borderRadius: 9, borderWidth: 1, minHeight: 36, paddingHorizontal: 10, justifyContent: 'center' },
+  intervalChoiceActive: { backgroundColor: '#E9F4EF', borderColor: colors.accent },
+  intervalChoiceText: { color: colors.muted, fontSize: 11, fontWeight: '700' },
+  intervalChoiceTextActive: { color: colors.accentDark },
   deviceRow: { alignItems: 'center', borderBottomColor: colors.line, borderBottomWidth: 1, flexDirection: 'row', gap: 8, paddingVertical: 12 },
   breadcrumbs: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 16 },
   breadcrumbText: { color: colors.accentDark, fontSize: 12, fontWeight: '700' },
