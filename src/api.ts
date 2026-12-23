@@ -226,34 +226,70 @@ export class SyncNestApi {
   }
 
   async listFolders(): Promise<RemoteFolder[]> {
+    const folders: RemoteFolder[] = []
+    let pageToken = ''
+    for (let page = 0; page < 10_000; page += 1) {
+      const pageResult = await this.listFoldersPage(pageToken)
+      folders.push(...pageResult.folders)
+      if (!pageResult.nextPageToken || !pageResult.hasMore || pageResult.nextPageToken === pageToken) break
+      pageToken = pageResult.nextPageToken
+    }
+    return folders
+  }
+
+  async listFoldersPage(pageToken = ''): Promise<{ folders: RemoteFolder[]; nextPageToken?: string; hasMore: boolean }> {
     const response = await this.call<JsonRecord>(
       'syncnest.desktop.v1.DirectoryService/ListFolders',
-      { pageSize: 100 },
+      { pageSize: 100, ...(pageToken ? { pageToken } : {}) },
     )
-    return Array.isArray(response.folders) ? response.folders.map(asFolder) : []
+    const nextPageToken = String(response.nextPageToken ?? response.next_page_token ?? '') || undefined
+    return {
+      folders: Array.isArray(response.folders) ? response.folders.map(asFolder) : [],
+      nextPageToken,
+      hasMore: response.hasMore !== false && response.has_more !== false,
+    }
   }
 
   async listDirectory(folderId: string, relativePath = ''): Promise<RemoteEntry[]> {
-    const response = await this.call<JsonRecord>(
-      'syncnest.desktop.v1.DesktopService/ListDirectory',
-      { folderId, relativePath },
-    )
-    return Array.isArray(response.entries)
-      ? response.entries.map((entry) => asEntry(entry, relativePath))
-      : []
+    const entries: RemoteEntry[] = []
+    let pageToken = ''
+    for (let page = 0; page < 10_000; page += 1) {
+      const pageResult = await this.listDirectoryPage(folderId, relativePath, pageToken)
+      entries.push(...pageResult.entries)
+      if (!pageResult.nextPageToken || !pageResult.hasMore || pageResult.nextPageToken === pageToken) break
+      pageToken = pageResult.nextPageToken
+    }
+    return entries
   }
 
-  async getEntryChangeCursor(folderId: string): Promise<number> {
+  async listDirectoryPage(folderId: string, relativePath = '', pageToken = ''): Promise<{
+    entries: RemoteEntry[]
+    nextPageToken?: string
+    hasMore: boolean
+  }> {
+    const response = await this.call<JsonRecord>(
+      'syncnest.desktop.v1.DesktopService/ListDirectory',
+      { folderId, relativePath, pageSize: 200, ...(pageToken ? { pageToken } : {}) },
+    )
+    const nextPageToken = String(response.nextPageToken ?? response.next_page_token ?? '') || undefined
+    return {
+      entries: Array.isArray(response.entries) ? response.entries.map((entry) => asEntry(entry, relativePath)) : [],
+      nextPageToken,
+      hasMore: response.hasMore !== false && response.has_more !== false,
+    }
+  }
+
+  async getEntryChangeCursor(folderId: string): Promise<string> {
     const response = await this.call<JsonRecord>(
       'syncnest.desktop.v1.DesktopService/GetEntryChangeCursor',
       { folderId },
     )
-    return Number(response.sequence ?? 0)
+    return String(response.sequence ?? '0')
   }
 
-  async listEntryChanges(folderId: string, afterSequence: number, pageSize = 200): Promise<{
+  async listEntryChanges(folderId: string, afterSequence: string, pageSize = 200): Promise<{
     changes: EntryChange[]
-    nextSequence: number
+    nextSequence: string
     hasMore: boolean
   }> {
     const response = await this.call<JsonRecord>(
@@ -264,7 +300,7 @@ export class SyncNestApi {
       ? response.changes.map((value) => {
           const change = (value ?? {}) as JsonRecord
           return {
-            sequence: Number(change.sequence ?? 0),
+            sequence: String(change.sequence ?? '0'),
             entryId: String(change.entryId ?? change.entry_id ?? ''),
             relativePath: String(change.relativePath ?? change.relative_path ?? ''),
             kind: String(change.kind ?? ''),
@@ -281,7 +317,7 @@ export class SyncNestApi {
       : []
     return {
       changes,
-      nextSequence: Number(response.nextSequence ?? response.next_sequence ?? afterSequence),
+      nextSequence: String(response.nextSequence ?? response.next_sequence ?? afterSequence),
       hasMore: response.hasMore === true || response.has_more === true,
     }
   }

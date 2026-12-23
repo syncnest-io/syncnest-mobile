@@ -52,18 +52,21 @@ export type SyncIndexEntry = {
   revision: string
   size: number
   contentHash?: string
+  modifiedAt?: number
 }
 
 export type SyncIndex = {
   folderId: string
   folderName: string
   lastSyncedAt?: string
-  changeCursor?: number
+  /** uint64 sequence encoded as a decimal string to avoid JS precision loss. */
+  changeCursor?: string
+  localRootModifiedAt?: number
   entries: Record<string, SyncIndexEntry>
 }
 
 export type EntryChange = {
-  sequence: number
+  sequence: string
   entryId: string
   relativePath: string
   kind: 'created' | 'updated' | 'moved' | 'deleted' | string
@@ -92,6 +95,26 @@ export type SyncFailure = {
   message: string
 }
 
+export type LocalChangeKind = 'created' | 'updated' | 'deleted'
+
+export type LocalChange = {
+  kind: LocalChangeKind
+  relativePath: string
+  fileUri?: string
+  size: number
+  contentHash?: string
+  modifiedAt?: number
+  baseline?: SyncIndexEntry
+}
+
+export type ConflictResolution = 'keep-local' | 'keep-server' | 'save-copy'
+
+export type SyncConflict = {
+  path: string
+  local: LocalChange
+  remote: EntryChange
+}
+
 export type SyncedFile = {
   relativePath: string
   fileUri: string
@@ -101,6 +124,7 @@ export type SyncedFile = {
   parentId?: string
   revision?: string
   contentHash?: string
+  localContentHash?: string
 }
 
 export type TransferRecord = {
@@ -113,6 +137,41 @@ export type TransferRecord = {
   detail: string
   startedAt: string
   finishedAt: string
+  conflictPaths?: string[]
+}
+
+export type UploadQueueState = 'queued' | 'running' | 'paused' | 'canceled' | 'completed' | 'error'
+
+export type UploadQueueItem = {
+  id: string
+  folderId: string
+  folderName: string
+  fileUri: string
+  relativePath: string
+  size: number
+  contentHash: string
+  parentId?: string
+  entryId?: string
+  revision?: string
+  expectedContentHash?: string
+  state: UploadQueueState
+  error?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export type SyncJournalPhase = 'prepare' | 'executing' | 'commit'
+
+export type SyncJournal = {
+  folderId: string
+  folderName: string
+  operationId: string
+  phase: SyncJournalPhase
+  operation: 'download' | 'upload' | 'delete' | 'move'
+  path: string
+  tempPath?: string
+  startedAt: string
+  updatedAt: string
 }
 
 export type BackgroundSyncSettings = {
@@ -136,8 +195,11 @@ export type DeviceSession = {
 export type SyncResult = {
   index: SyncIndex
   downloadedFiles: number
+  uploadedFiles: number
   skippedFiles: number
   deletedFiles: number
+  localDeletedFiles: number
   totalBytes: number
   failures: SyncFailure[]
+  conflicts: SyncConflict[]
 }
